@@ -54,6 +54,7 @@ _SPEC = extractor_spec(
     # 16 ConvRefiner hidden blocks (64 / 128 channels) as one BF16 kernel each: BF16 extract 55.5 -> 36.8 ms
     fused_bf16_blocks=("net.decoder.",),
     channels_last=True,  # BF16 extract at 1200 px, interleaved in one process (sm_120): 76 -> 56 ms
+    cuda_graph=True,
     extra_passes=_PASSES,
     structural_passes=tuple(_PASSES),
 )

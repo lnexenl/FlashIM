@@ -134,8 +134,8 @@ class RDD(FeatureMatcher, nn.Module):
     def forward(self, image: Tensor) -> tuple[Tensor, Tensor]:
         """``(descriptor map [B, C, H/4, W/4], keypoint score map [B, 1, H, W])``. ``detector`` reads only the raw
         image (no dependency on the descriptor branch), so on CUDA it runs on a side stream concurrent with
-        ``describe`` instead of serialized after it."""
-        if not image.is_cuda:
+        ``describe`` instead of serialized after it (serialized during CUDA graph capture)."""
+        if not image.is_cuda or torch.cuda.is_current_stream_capturing():
             return self.describe(image), self.detector(image)
         current = torch.cuda.current_stream(image.device)
         side = self._detector_stream(image.device)
@@ -153,6 +153,49 @@ class RDD(FeatureMatcher, nn.Module):
             self._detector_stream_ = stream
         return stream
 
+    def _extract_core(self, image: Tensor, k: int) -> tuple[Tensor, Tensor, Tensor]:
+        cfg = self.config
+        new_h, new_w = image.shape[-2:]
+        descriptor_map, score_map = self(image)
+        keypoints, scores = kp.detect_keypoints(score_map, k, cfg.nms_radius, cfg.softargmax_temperature)
+        descriptors = kp.sample_descriptors(F.normalize(descriptor_map.float(), dim=1), keypoints, new_h, new_w)
+        return keypoints, scores, descriptors
+
+    def _run_graphed(self, image: Tensor, k: int) -> tuple[Tensor, Tensor, Tensor]:
+        graphs = getattr(self, "graphs", 0)
+        if not graphs or not image.is_cuda or torch.is_grad_enabled() or torch.compiler.is_compiling():
+            return self._extract_core(image, k)
+        from collections import OrderedDict
+
+        from flashim.engines.cuda_graph import CudaGraphRunner
+
+        cache = self.__dict__.setdefault("_graph_runners", OrderedDict())
+        key = (image.shape, image.dtype, image.device, k)
+        runner = cache.get(key)
+        if runner is not None:
+            cache.move_to_end(key)
+            kpts, sc, desc = runner(image)
+            return kpts.clone(), sc.clone(), desc.clone()
+        seen = self.__dict__.setdefault("_graph_seen", {})
+        hits = seen.get(key, 0) + 1
+        seen[key] = hits
+        if hits < 2:
+            return self._extract_core(image, k)
+        runner = CudaGraphRunner(lambda x, _k=k: self._extract_core(x, _k), warmups=2)
+        try:
+            kpts, sc, desc = runner(image)
+        except RuntimeError:
+            self.graphs = 0
+            del runner
+            cache.clear()
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+            return self._extract_core(image, k)
+        cache[key] = runner
+        while len(cache) > graphs:
+            cache.popitem(last=False)
+        return kpts.clone(), sc.clone(), desc.clone()
+
     # -- sparse API ------------------------------------------------------------------------------
 
     @torch.inference_mode()
@@ -165,11 +208,7 @@ class RDD(FeatureMatcher, nn.Module):
         new_h, new_w = target_size(height, width, resize)
         if (new_h, new_w) != (height, width):
             image = F.interpolate(image, size=(new_h, new_w), mode="bilinear", align_corners=False, antialias=True)
-        descriptor_map, score_map = self(image)
-        keypoints, scores = kp.detect_keypoints(
-            score_map, top_k or cfg.top_k, cfg.nms_radius, cfg.softargmax_temperature
-        )
-        descriptors = kp.sample_descriptors(F.normalize(descriptor_map.float(), dim=1), keypoints, new_h, new_w)
+        keypoints, scores, descriptors = self._run_graphed(image, top_k or cfg.top_k)
         keypoints = keypoints * device_constant([width / new_w, height / new_h], keypoints)
         return SparseFeatures(keypoints, scores, descriptors, (height, width))
 

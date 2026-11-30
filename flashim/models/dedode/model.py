@@ -112,12 +112,19 @@ class DeDoDe(sparse.SparseExtractor):
     def normalize(self, image: Tensor) -> Tensor:
         return ((image - self.mean) / self.std).to(self.compute_dtype)
 
-    def detect(self, image: Tensor, top_k: int | None) -> tuple[Tensor, Tensor, Tensor]:
+    def _detect_once(self, image: Tensor, top_k: int) -> tuple[Tensor, Tensor, Tensor]:
         x = self.normalize(image)
         logits = self.detector(x)[0]  # [1, H, W]
-        keypoints, probs = sample_keypoints(logits, top_k or self.default_top_k, self.sampler)
+        keypoints, probs = sample_keypoints(logits, top_k, self.sampler)
         # = bilinear_at(self.descriptor(x), keypoints), without forming the last scale's dense map
         descriptors = F.normalize(self.descriptor(x, points=keypoints), dim=-1)
+        return keypoints, probs, descriptors
+
+    def detect(self, image: Tensor, top_k: int | None) -> tuple[Tensor, Tensor, Tensor]:
+        k = top_k or self.default_top_k
+        keypoints, probs, descriptors = self._run_graphed("detect", self._detect_once, image, k)
+        if self.graphs:
+            return keypoints.clone(), probs.clone(), descriptors.clone()
         return keypoints, probs, descriptors
 
     def describe_keypoints(self, image: Tensor, keypoints: Tensor) -> Tensor:

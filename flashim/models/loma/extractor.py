@@ -72,12 +72,19 @@ class LoMaExtractor(DeDoDe):
             descriptor_state=state.descriptor, dinov2_state=state.dinov2, device=device,
         )
 
-    def _detect(self, image: Tensor, descriptor_image: Tensor, top_k: int | None) -> tuple[Tensor, Tensor, Tensor]:
+    def _detect_once(self, image: Tensor, descriptor_image: Tensor, top_k: int) -> tuple[Tensor, Tensor, Tensor]:
         logits = self.detector(self.normalize(image))[0]  # [1, H, W]
-        keypoints, probs = sample_keypoints(logits, top_k or self.default_top_k, self.sampler)
+        keypoints, probs = sample_keypoints(logits, top_k, self.sampler)
         (height, width), (desc_h, desc_w) = image.shape[-2:], descriptor_image.shape[-2:]
         points = (keypoints + 0.5) * device_constant([desc_w / width, desc_h / height], keypoints) - 0.5
         descriptors = self.descriptor(descriptor_image.to(self.compute_dtype), points=points)
+        return keypoints, probs, descriptors
+
+    def _detect(self, image: Tensor, descriptor_image: Tensor, top_k: int | None) -> tuple[Tensor, Tensor, Tensor]:
+        k = top_k or self.default_top_k
+        keypoints, probs, descriptors = self._run_graphed("detect", self._detect_once, image, descriptor_image, k)
+        if self.graphs:
+            return keypoints.clone(), probs.clone(), descriptors.clone()
         return keypoints, probs, descriptors
 
     def detect(self, image: Tensor, top_k: int | None) -> tuple[Tensor, Tensor, Tensor]:

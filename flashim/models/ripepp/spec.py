@@ -51,6 +51,7 @@ def _spec(name: str, default_variant: str, description: str, *, quantized_preset
         compile_failures=RIPE_COMPILE_FAILURES if quantized_presets else None,
         fused_bf16_blocks=("net.decoder.",),
         channels_last=True,
+        cuda_graph=True,
         extra_passes=_PASSES,
         structural_passes=tuple(_PASSES),
     )
