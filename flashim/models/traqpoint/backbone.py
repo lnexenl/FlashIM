@@ -6,6 +6,8 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
+from flashim import ops
+
 
 class LayerNorm2d(nn.Module):
     """Channels-first LayerNorm over dim 1 of a ``[B, C, H, W]`` tensor (float32 statistics in NCHW)."""
@@ -31,6 +33,8 @@ class LayerNorm2d(nn.Module):
 class ConvNeXtBlock(nn.Module):
     """dwconv7x7 -> LayerNorm -> Linear(4x) -> GELU -> Linear -> layer scale, residual."""
 
+    fused_dynamic_int8: bool = False
+
     def __init__(self, dim: int) -> None:
         super().__init__()
         self.dwconv = nn.Conv2d(dim, dim, kernel_size=7, padding=3, groups=dim)
@@ -54,6 +58,17 @@ class ConvNeXtBlock(nn.Module):
 
     def forward(self, x: Tensor) -> Tensor:
         y = self.dwconv(x).permute(0, 2, 3, 1)
+        if self.fused_dynamic_int8 and self.gamma is None and y.dtype == torch.bfloat16 and y.is_cuda:
+            b, h, w, c = y.shape
+            flat_y = y.contiguous().view(-1, c)
+            q1, s1 = ops.layernorm_quantize_int8_rows(flat_y, self.norm.weight, self.norm.bias, self.norm.eps)
+            h_mid = ops.int8_linear(q1, self.pwconv1.weight_int8, s1, self.pwconv1.weight_scale, self.pwconv1.bias)
+            q2, s2 = ops.gelu_quantize_int8_rows(h_mid, self.act.approximate)
+            flat_x = x.permute(0, 2, 3, 1).contiguous().view(-1, c)
+            out = ops.int8_linear(
+                q2, self.pwconv2.weight_int8, s2, self.pwconv2.weight_scale, self.pwconv2.bias, residual=flat_x
+            )
+            return out.view(b, h, w, c).permute(0, 3, 1, 2)
         y = self.pwconv2(self.act(self.pwconv1(self.norm(y))))
         if self.gamma is not None:
             y = self.gamma * y
