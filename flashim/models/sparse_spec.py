@@ -33,13 +33,6 @@ from flashim.quant.scheme import (
     QuantScheme,
 )
 
-AUTOTUNE_FAILURE = "Dynamo ListVariable assertion with autotuned INT8/MXFP8 convolutions (measured torch 2.11, sm_120)"
-QUANT_COMPILE_FAILURES = {preset: AUTOTUNE_FAILURE for preset in ("int8", "fp8")}
-RIPE_COMPILE_FAILURES = {
-    **QUANT_COMPILE_FAILURES,
-    "bf16": "Inductor scheduler KeyError (measured torch 2.11, sm_120)",
-}
-
 
 def _set_precision(model: nn.Module, config: RunConfig) -> None:
     if config.precision.compute_dtype != "fp32":

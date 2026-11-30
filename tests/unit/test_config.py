@@ -289,53 +289,31 @@ SM120 =dataclasses.replace(WITH_FP8, arch="sm_120", capability=(12, 0))
 
 @pytest.mark.parametrize("name", ["alike", "xfeat", "dedode", "dedode-g", "dad", "ripe", "ripepp", "xoftr",
                                   "ripepp-lightglue", "loma", "loma-b128", "loma-b", "loma-g", "loma-l", "loma-r"])
-@pytest.mark.parametrize("preset", ["int8", "fp8"])
-def test_measured_compile_failures_resolve_to_eager(name, preset):
+@pytest.mark.parametrize("preset", ["bf16", "int8", "fp8"])
+def test_previously_blocked_models_resolve_to_compile(name, preset):
     fallbacks = {}
     config = resolve(name, preset, overrides=["engine.kind=compile"], platform=SM120, fallbacks=fallbacks)
-    assert config.engine.kind == "eager" and all(c.engine.kind == "eager" for c in config.components.values())
-    assert "ListVariable" in fallbacks[f"{name}.engine"]
-    if preset != config.preset:
-        assert "fp8 -> int8" in fallbacks[name]
+    assert config.engine.kind == "compile" and all(c.engine.kind == "compile" for c in config.components.values())
+    assert f"{name}.engine" not in fallbacks
 
 
-@pytest.mark.parametrize("name", ["ripe", "ripepp", "ripepp-lightglue"])
-def test_inductor_compile_failure_is_strict(name):
-    with pytest.raises(ValueError, match=f"{name} bf16 engine 'compile'.*Inductor scheduler KeyError"):
-        resolve(name, "bf16", overrides=["engine.kind=compile", "optimize.strict=true"], platform=SM120)
-
-
-def test_engine_guard_respects_target_and_component_overrides():
+def test_engine_guard_respects_target_and_strict():
+    spec = dataclasses.replace(
+        _toy_spec(),
+        name="toy_guard",
+        engines={"compile": EngineSpec(), "eager": EngineSpec()},
+        compile_failures={"fp32": "measured failure"},
+    )
+    register_spec("toy_guard", spec)
     options = ["engine.kind=compile"]
     for target in (Platform("cpu"), Platform("rocm", arch="gfx942")):
-        assert resolve("xfeat", "int8", overrides=options, platform=target).engine.kind == "compile"
-    for name, preset in [("ripepp-aachen", "bf16"), ("ripepp-scared", "bf16"), ("ripe", "fp32"), ("disk", "int8"),
-                         ("raco-xfeat", "int8"), ("raco-xfeat-lightglue", "fp8")]:
-        config = resolve(name, preset, overrides=options, platform=SM120)
-        assert config.engine.kind == "compile" and all(c.engine.kind == "compile" for c in config.components.values())
-    config = resolve("loma-b", "int8", overrides=[*options, "components.extractor.preset=bf16"], platform=SM120)
-    assert all(child.engine.kind == "compile" for child in config.components.values())
-    config = resolve("xfeat", "int8", config={"precision": {"quant": None}}, overrides=options, platform=SM120)
-    assert config.engine.kind == "compile"
+        assert resolve("toy_guard", "fp32", overrides=options, platform=target).engine.kind == "compile"
     fallbacks = {}
-    config = resolve("loma-b", "int8", overrides=["components.extractor.engine.kind=compile"],
-                     platform=SM120, fallbacks=fallbacks)
-    assert config.components["extractor"].engine.kind == "eager" and list(fallbacks) == ["extractor.engine"]
-
-
-@pytest.mark.parametrize("torch_version", ["2.10.0", "2.11.0", "2.12.0"])
-@pytest.mark.parametrize(("model", "preset", "reason"), [
-    ("xfeat", "int8", "ListVariable"), ("ripepp-lightglue", "bf16", "Inductor scheduler KeyError"),
-])
-def test_cuda_guard_across_torch_versions(monkeypatch, torch_version, model, preset, reason):
-    monkeypatch.setattr(torch, "__version__", torch_version)
-    options = ["engine.kind=compile"]
-    fallbacks = {}
-    config = resolve(model, preset, overrides=options, platform=NO_FP8, fallbacks=fallbacks)
+    config = resolve("toy_guard", "fp32", overrides=options, platform=SM120, fallbacks=fallbacks)
     assert config.engine.kind == "eager"
-    assert reason in fallbacks[f"{model}.engine"] and "measured torch 2.11, sm_120" in fallbacks[f"{model}.engine"]
-    with pytest.raises(ValueError, match=f"{model} {preset} engine 'compile'.*{reason}.*measured torch 2.11, sm_120"):
-        resolve(model, preset, overrides=[*options, "optimize.strict=true"], platform=NO_FP8)
+    assert "measured failure" in fallbacks["toy_guard.engine"]
+    with pytest.raises(ValueError, match="toy_guard fp32 engine 'compile'.*measured failure"):
+        resolve("toy_guard", "fp32", overrides=[*options, "optimize.strict=true"], platform=SM120)
 
 
 def test_engine_fallback_reaches_both_build_entry_points(monkeypatch, caplog):

@@ -816,9 +816,11 @@ def _residual_args(residual: Tensor | None, out: Tensor) -> tuple:
     return (residual, residual.shape[-1], *residual.stride())
 
 
-def _int8_conv2d_triton(
-    x, weight, a_scale, w_scale, bias, kh, kw, sh, sw, ph, pw, dh, dw, *, relu=False, residual=None,
-    residual_scale=None, out_scale=None,
+@torch.library.custom_op("flashim::int8_conv2d_triton", mutates_args=())
+def _int8_conv2d_op(
+    x: Tensor, weight: Tensor, a_scale: Tensor, w_scale: Tensor, bias: Tensor | None,
+    kh: int, kw: int, sh: int, sw: int, ph: int, pw: int, dh: int, dw: int,
+    relu: bool, residual: Tensor | None, residual_scale: Tensor | None, out_scale: Tensor | None,
 ) -> Tensor:
     b, h, w, cin = x.shape
     cout = weight.shape[0]
@@ -839,8 +841,33 @@ def _int8_conv2d_triton(
     return out
 
 
-def _int8_conv2d_maxpool_triton(
-    x, weight, a_scale, w_scale, bias, kh, kw, sh, sw, ph, pw, dh, dw, *, relu=False, out_scale
+@_int8_conv2d_op.register_fake
+def _(
+    x: Tensor, weight: Tensor, a_scale: Tensor, w_scale: Tensor, bias: Tensor | None,
+    kh: int, kw: int, sh: int, sw: int, ph: int, pw: int, dh: int, dw: int,
+    relu: bool, residual: Tensor | None, residual_scale: Tensor | None, out_scale: Tensor | None,
+) -> Tensor:
+    b, h, w, _ = x.shape
+    cout = weight.shape[0]
+    ho = (h + 2 * ph - dh * (kh - 1) - 1) // sh + 1
+    wo = (w + 2 * pw - dw * (kw - 1) - 1) // sw + 1
+    return x.new_empty((b, ho, wo, cout), dtype=torch.int8 if out_scale is not None else torch.bfloat16)
+
+
+def _int8_conv2d_triton(
+    x, weight, a_scale, w_scale, bias, kh, kw, sh, sw, ph, pw, dh, dw, *, relu=False, residual=None,
+    residual_scale=None, out_scale=None,
+) -> Tensor:
+    return _int8_conv2d_op(
+        x, weight, a_scale, w_scale, bias, kh, kw, sh, sw, ph, pw, dh, dw, relu, residual, residual_scale, out_scale
+    )
+
+
+@torch.library.custom_op("flashim::int8_conv2d_maxpool_triton", mutates_args=())
+def _int8_conv2d_maxpool_op(
+    x: Tensor, weight: Tensor, a_scale: Tensor, w_scale: Tensor, bias: Tensor | None,
+    kh: int, kw: int, sh: int, sw: int, ph: int, pw: int, dh: int, dw: int,
+    relu: bool, out_scale: Tensor,
 ) -> tuple[Tensor, Tensor]:
     b, h, w, cin = x.shape
     cout = weight.shape[0]
@@ -857,6 +884,30 @@ def _int8_conv2d_maxpool_triton(
         HAS_BIAS=bias is not None, RELU=relu, HAS_RESIDUAL=False, HAS_RES_SCALE=False, QUANT_OUT=False, POOL=True,
     )
     return out, pooled
+
+
+@_int8_conv2d_maxpool_op.register_fake
+def _(
+    x: Tensor, weight: Tensor, a_scale: Tensor, w_scale: Tensor, bias: Tensor | None,
+    kh: int, kw: int, sh: int, sw: int, ph: int, pw: int, dh: int, dw: int,
+    relu: bool, out_scale: Tensor,
+) -> tuple[Tensor, Tensor]:
+    b, h, w, _ = x.shape
+    cout = weight.shape[0]
+    ho = (h + 2 * ph - dh * (kh - 1) - 1) // sh + 1
+    wo = (w + 2 * pw - dw * (kw - 1) - 1) // sw + 1
+    return (
+        x.new_empty((b, ho, wo, cout), dtype=torch.bfloat16),
+        x.new_empty((b, ho // 2, wo // 2, cout), dtype=torch.int8),
+    )
+
+
+def _int8_conv2d_maxpool_triton(
+    x, weight, a_scale, w_scale, bias, kh, kw, sh, sw, ph, pw, dh, dw, *, relu=False, out_scale
+) -> tuple[Tensor, Tensor]:
+    return _int8_conv2d_maxpool_op(
+        x, weight, a_scale, w_scale, bias, kh, kw, sh, sw, ph, pw, dh, dw, relu, out_scale
+    )
 
 
 def _int8_conv2d_eligible(x, weight, a_scale, w_scale, bias, kh, kw, sh, sw, ph, pw, dh, dw, **_) -> bool:
@@ -1078,9 +1129,11 @@ def _mxfp8_conv2d_kernel(
         tl.store(out_ptrs, out.to(tl.bfloat16), mask=mask_m[:, None] & mask_n[None, :])
 
 
-def _mxfp8_conv2d_triton(
-    x, channel_exponent, weight, weight_exponent, bias, kh, kw, sh, sw, ph, pw, dh, dw, *, relu=False, residual=None,
-    residual_scale=None, out_exponent=None,
+@torch.library.custom_op("flashim::mxfp8_conv2d_triton", mutates_args=())
+def _mxfp8_conv2d_op(
+    x: Tensor, channel_exponent: Tensor, weight: Tensor, weight_exponent: Tensor, bias: Tensor | None,
+    kh: int, kw: int, sh: int, sw: int, ph: int, pw: int, dh: int, dw: int,
+    relu: bool, residual: Tensor | None, residual_scale: Tensor | None, out_exponent: Tensor | None,
 ) -> Tensor:
     b, h, w, cin = x.shape
     cout = weight.shape[0]
@@ -1099,6 +1152,29 @@ def _mxfp8_conv2d_triton(
         HAS_RES_SCALE=residual_scale is not None, QUANT_OUT=quantize,
     )
     return out
+
+
+@_mxfp8_conv2d_op.register_fake
+def _(
+    x: Tensor, channel_exponent: Tensor, weight: Tensor, weight_exponent: Tensor, bias: Tensor | None,
+    kh: int, kw: int, sh: int, sw: int, ph: int, pw: int, dh: int, dw: int,
+    relu: bool, residual: Tensor | None, residual_scale: Tensor | None, out_exponent: Tensor | None,
+) -> Tensor:
+    b, h, w, _ = x.shape
+    cout = weight.shape[0]
+    ho = (h + 2 * ph - dh * (kh - 1) - 1) // sh + 1
+    wo = (w + 2 * pw - dw * (kw - 1) - 1) // sw + 1
+    return x.new_empty((b, ho, wo, cout), dtype=torch.float8_e4m3fn if out_exponent is not None else torch.bfloat16)
+
+
+def _mxfp8_conv2d_triton(
+    x, channel_exponent, weight, weight_exponent, bias, kh, kw, sh, sw, ph, pw, dh, dw, *, relu=False, residual=None,
+    residual_scale=None, out_exponent=None,
+) -> Tensor:
+    return _mxfp8_conv2d_op(
+        x, channel_exponent, weight, weight_exponent, bias, kh, kw, sh, sw, ph, pw, dh, dw,
+        relu, residual, residual_scale, out_exponent,
+    )
 
 
 def _mxfp8_conv2d_eligible(
@@ -1221,9 +1297,11 @@ def _mxfp8_conv2d_scaled_kernel(
         tl.store(out_ptrs, out.to(tl.bfloat16), mask=mask_m[:, None] & mask_n[None, :])
 
 
-def _mxfp8_conv2d_scaled_triton(
-    x, channel_exponent, weight, weight_exponent, bias, kh, kw, sh, sw, ph, pw, dh, dw, *, relu=False, residual=None,
-    out_exponent=None, residual_scale=None,
+@torch.library.custom_op("flashim::mxfp8_conv2d_scaled_triton", mutates_args=())
+def _mxfp8_conv2d_scaled_op(
+    x: Tensor, channel_exponent: Tensor, weight: Tensor, weight_exponent: Tensor, bias: Tensor | None,
+    kh: int, kw: int, sh: int, sw: int, ph: int, pw: int, dh: int, dw: int,
+    relu: bool, residual: Tensor | None, out_exponent: Tensor | None, residual_scale: Tensor | None,
 ) -> Tensor:
     b, h, w, cin = x.shape
     cout = weight.shape[0]
@@ -1242,6 +1320,29 @@ def _mxfp8_conv2d_scaled_triton(
         HAS_RES_SCALE=residual_scale is not None, QUANT_OUT=quantize,
     )
     return out
+
+
+@_mxfp8_conv2d_scaled_op.register_fake
+def _(
+    x: Tensor, channel_exponent: Tensor, weight: Tensor, weight_exponent: Tensor, bias: Tensor | None,
+    kh: int, kw: int, sh: int, sw: int, ph: int, pw: int, dh: int, dw: int,
+    relu: bool, residual: Tensor | None, out_exponent: Tensor | None, residual_scale: Tensor | None,
+) -> Tensor:
+    b, h, w, _ = x.shape
+    cout = weight.shape[0]
+    ho = (h + 2 * ph - dh * (kh - 1) - 1) // sh + 1
+    wo = (w + 2 * pw - dw * (kw - 1) - 1) // sw + 1
+    return x.new_empty((b, ho, wo, cout), dtype=torch.float8_e4m3fn if out_exponent is not None else torch.bfloat16)
+
+
+def _mxfp8_conv2d_scaled_triton(
+    x, channel_exponent, weight, weight_exponent, bias, kh, kw, sh, sw, ph, pw, dh, dw, *, relu=False, residual=None,
+    out_exponent=None, residual_scale=None,
+) -> Tensor:
+    return _mxfp8_conv2d_scaled_op(
+        x, channel_exponent, weight, weight_exponent, bias, kh, kw, sh, sw, ph, pw, dh, dw,
+        relu, residual, out_exponent, residual_scale,
+    )
 
 
 def _mxfp8_conv2d_scaled_eligible(
