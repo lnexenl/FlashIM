@@ -50,6 +50,7 @@ def _spec(name: str, default_variant: str, description: str, *, quantized_preset
         compile_regions=("net",),
         fused_bf16_blocks=("net.decoder.",),
         channels_last=True,
+        cuda_graph=True,
         extra_passes=_PASSES,
         structural_passes=tuple(_PASSES),
     )

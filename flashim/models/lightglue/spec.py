@@ -84,9 +84,9 @@ def _low_precision_similarity(model: LightGlue, ctx) -> int:
 
 
 def _cuda_graph(model: LightGlue, ctx) -> int | str:
-    """Eager engine, no early stopping: replay ``best_matches`` from one CUDA graph per keypoint-count pair
-    (bit-identical to eager; removes 59-76% CPU launch overhead at N=1024..2048)."""
-    if ctx.config.engine.kind != "eager":
+    """Eager / compile engines, no early stopping: replay ``best_matches`` from one CUDA graph per keypoint-count pair
+    (bit-identical to eager/compile; removes 59-76% CPU launch overhead at N=1024..2048)."""
+    if ctx.config.engine.kind not in ("eager", "compile"):
         return f"skipped: engine {ctx.config.engine.kind}"
     if model.config.depth_confidence > 0:
         return "skipped: early stopping (depth_confidence > 0)"

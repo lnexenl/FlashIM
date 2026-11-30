@@ -57,6 +57,7 @@ SPEC = extractor_spec(
     compile_regions=("unet.path_down.0", "unet.path_down.1", "unet.path_down.2", "unet.path_down.3", "unet.path_down.4",
                      "unet.path_up.0", "unet.path_up.1", "unet.path_up.2"),
     has_batchnorm=False,
+    cuda_graph=True,
     extra_passes={
         # Splits the 129-channel output conv into two smaller ones (desc_dim + 1 -> desc_dim, 1), which alone is
         # measurably faster (DISK bf16 eager 1600px: 67.9ms -> 50.0ms) for the same FP32 precision on both halves --

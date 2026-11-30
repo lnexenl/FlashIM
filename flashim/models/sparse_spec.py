@@ -71,11 +71,11 @@ def _fused_bf16_blocks(prefixes: Sequence[str]):
 
 
 def _cuda_graph(model: nn.Module, ctx: BuildContext) -> int | str:
-    """Eager engine (bf16 / int8 / fp8): replay the static-shape dense trunk from a per-shape CUDA graph
-    (:attr:`SparseExtractor.graphs`); bit-identical to eager, eliminates Python / Triton dispatch overhead."""
+    """Eager / compile engines (bf16 / int8 / fp8): replay the static-shape dense trunk from a per-shape CUDA graph
+    (:attr:`SparseExtractor.graphs`); bit-identical to eager/compile, eliminates Python / Triton dispatch overhead."""
     if ctx.config.precision.compute_dtype == "fp32":
         return "skipped: fp32"
-    if ctx.config.engine.kind != "eager":
+    if ctx.config.engine.kind not in ("eager", "compile"):
         return f"skipped: engine {ctx.config.engine.kind}"
     if not ctx.platform.supports(Feature.CUDA_GRAPHS):
         return f"skipped: no CUDA graphs on {ctx.platform.describe()}"

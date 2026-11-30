@@ -72,6 +72,7 @@ _SPEC = extractor_spec(
     compile_regions=("detector", "descriptor"),
     fused_bf16_blocks=("detector.decoder.", "descriptor.decoder."),  # as DaD's spec
     channels_last=True,
+    cuda_graph=True,
     extra_passes=_PASSES,
     structural_passes=tuple(_PASSES),
 )
