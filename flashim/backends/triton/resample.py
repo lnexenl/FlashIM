@@ -111,7 +111,8 @@ def _launch(
     return out
 
 
-def upsample_concat(features: Tensor, coarse: Tensor, *, coarse_first: bool = False) -> Tensor:
+@torch.library.custom_op("flashim::upsample_concat_triton", mutates_args=())
+def _upsample_concat_op(features: Tensor, coarse: Tensor, coarse_first: bool) -> Tensor:
     batch, c_features, height, width = features.shape
     out = torch.empty(
         batch, c_features + coarse.shape[1], height, width, device=features.device, dtype=features.dtype,
@@ -120,10 +121,34 @@ def upsample_concat(features: Tensor, coarse: Tensor, *, coarse_first: bool = Fa
     return _launch(coarse, features, out, concat=True, coarse_first=coarse_first)
 
 
-def upsample_concat_int8(features: Tensor, coarse: Tensor, scale: Tensor) -> Int8Tensor:
+@_upsample_concat_op.register_fake
+def _(features: Tensor, coarse: Tensor, coarse_first: bool) -> Tensor:
+    batch, c_features, height, width = features.shape
+    return torch.empty(
+        (batch, c_features + coarse.shape[1], height, width),
+        device=features.device, dtype=features.dtype, memory_format=torch.channels_last,
+    )
+
+
+def upsample_concat(features: Tensor, coarse: Tensor, *, coarse_first: bool = False) -> Tensor:
+    return _upsample_concat_op(features, coarse, coarse_first)
+
+
+@torch.library.custom_op("flashim::upsample_concat_int8_triton", mutates_args=())
+def _upsample_concat_int8_op(features: Tensor, coarse: Tensor, scale: Tensor) -> Tensor:
     batch, c_features, height, width = features.shape
     out = torch.empty(batch, height, width, c_features + coarse.shape[1], device=features.device, dtype=torch.int8)
-    return Int8Tensor(_launch(coarse, features, out, concat=True, scale=scale), scale)
+    return _launch(coarse, features, out, concat=True, scale=scale)
+
+
+@_upsample_concat_int8_op.register_fake
+def _(features: Tensor, coarse: Tensor, scale: Tensor) -> Tensor:
+    batch, c_features, height, width = features.shape
+    return features.new_empty((batch, height, width, c_features + coarse.shape[1]), dtype=torch.int8)
+
+
+def upsample_concat_int8(features: Tensor, coarse: Tensor, scale: Tensor) -> Int8Tensor:
+    return Int8Tensor(_upsample_concat_int8_op(features, coarse, scale), scale)
 
 
 @triton.jit
@@ -163,15 +188,18 @@ def _upsample_add_nhwc_kernel(
     tl.store(out_ptr + ((row.to(tl.int64) * W + x) * C)[:, None] + c[None, :], value, mask=m)
 
 
-def upsample_add(
-    coarse: Tensor, delta: Tensor, *, align_corners: bool = False, out_dtype: torch.dtype | None = None
-) -> Tensor:
-    if not align_corners and out_dtype is None:
+_ADD_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
+_ADD_DTYPE_CODE = {None: 0, torch.float32: 0, torch.bfloat16: 1, torch.float16: 2}
+
+
+@torch.library.custom_op("flashim::upsample_add_triton", mutates_args=())
+def _upsample_add_op(coarse: Tensor, delta: Tensor, align_corners: bool, dtype_code: int, use_tile: bool) -> Tensor:
+    if use_tile:
         out = torch.empty(delta.shape, device=delta.device, dtype=torch.float32, memory_format=torch.channels_last)
         return _launch(coarse, delta, out, concat=False)
     batch, channels, height, width = delta.shape
     h, w = coarse.shape[2:]
-    dtype = out_dtype or torch.float32
+    dtype = _ADD_DTYPES[dtype_code]
     out = torch.empty(delta.shape, device=delta.device, dtype=dtype, memory_format=torch.channels_last)
     scale_h = (h - 1) / (height - 1) if (align_corners and height > 1) else (0.0 if align_corners else h / height)
     scale_w = (w - 1) / (width - 1) if (align_corners and width > 1) else (0.0 if align_corners else w / width)
@@ -182,6 +210,19 @@ def upsample_add(
         ALIGN_CORNERS=align_corners, ROUND_BF16=dtype == torch.bfloat16, num_warps=4,
     )
     return out
+
+
+@_upsample_add_op.register_fake
+def _(coarse: Tensor, delta: Tensor, align_corners: bool, dtype_code: int, use_tile: bool) -> Tensor:
+    dtype = torch.float32 if use_tile else _ADD_DTYPES[dtype_code]
+    return torch.empty(delta.shape, device=delta.device, dtype=dtype, memory_format=torch.channels_last)
+
+
+def upsample_add(
+    coarse: Tensor, delta: Tensor, *, align_corners: bool = False, out_dtype: torch.dtype | None = None
+) -> Tensor:
+    use_tile = not align_corners and out_dtype is None
+    return _upsample_add_op(coarse, delta, align_corners, _ADD_DTYPE_CODE[out_dtype], use_tile)
 
 
 # -- exact 2x upsampling at the memory roofline (sm_89 / sm_90) ---------------------------------------------------------
@@ -345,7 +386,8 @@ def _launch_pair(
     return out
 
 
-def upsample_concat_pair(features: Tensor, coarse: Tensor, *, coarse_first: bool = False) -> Tensor:
+@torch.library.custom_op("flashim::upsample_concat_pair_triton", mutates_args=())
+def _upsample_concat_pair_op(features: Tensor, coarse: Tensor, coarse_first: bool) -> Tensor:
     batch, c_features, height, width = features.shape
     out = torch.empty(
         batch, c_features + coarse.shape[1], height, width, device=features.device, dtype=torch.bfloat16,
@@ -354,13 +396,38 @@ def upsample_concat_pair(features: Tensor, coarse: Tensor, *, coarse_first: bool
     return _launch_pair(features, coarse, out, None, coarse_first=coarse_first)
 
 
-def upsample_concat_int8_pair(features: Tensor, coarse: Tensor, scale: Tensor) -> Int8Tensor:
+@_upsample_concat_pair_op.register_fake
+def _(features: Tensor, coarse: Tensor, coarse_first: bool) -> Tensor:
+    batch, c_features, height, width = features.shape
+    return torch.empty(
+        (batch, c_features + coarse.shape[1], height, width),
+        device=features.device, dtype=torch.bfloat16, memory_format=torch.channels_last,
+    )
+
+
+def upsample_concat_pair(features: Tensor, coarse: Tensor, *, coarse_first: bool = False) -> Tensor:
+    return _upsample_concat_pair_op(features, coarse, coarse_first)
+
+
+@torch.library.custom_op("flashim::upsample_concat_int8_pair_triton", mutates_args=())
+def _upsample_concat_int8_pair_op(features: Tensor, coarse: Tensor, scale: Tensor) -> Tensor:
     batch, c_features, height, width = features.shape
     out = torch.empty(batch, height, width, c_features + coarse.shape[1], device=features.device, dtype=torch.int8)
-    return Int8Tensor(_launch_pair(features, coarse, out, scale), scale)
+    return _launch_pair(features, coarse, out, scale)
 
 
-def upsample_add_rows(coarse: Tensor, delta: Tensor) -> Tensor:
+@_upsample_concat_int8_pair_op.register_fake
+def _(features: Tensor, coarse: Tensor, scale: Tensor) -> Tensor:
+    batch, c_features, height, width = features.shape
+    return features.new_empty((batch, height, width, c_features + coarse.shape[1]), dtype=torch.int8)
+
+
+def upsample_concat_int8_pair(features: Tensor, coarse: Tensor, scale: Tensor) -> Int8Tensor:
+    return Int8Tensor(_upsample_concat_int8_pair_op(features, coarse, scale), scale)
+
+
+@torch.library.custom_op("flashim::upsample_add_rows_triton", mutates_args=())
+def _upsample_add_rows_op(coarse: Tensor, delta: Tensor) -> Tensor:
     batch, channels, height, width = delta.shape
     h, w = coarse.shape[2:]
     out = torch.empty(delta.shape, device=delta.device, dtype=torch.float32, memory_format=torch.channels_last)
@@ -370,6 +437,17 @@ def upsample_add_rows(coarse: Tensor, delta: Tensor) -> Tensor:
         C=channels, BLOCK_X=block_x, PC=triton.next_power_of_2(channels), num_warps=num_warps,
     )
     return out
+
+
+@_upsample_add_rows_op.register_fake
+def _(coarse: Tensor, delta: Tensor) -> Tensor:
+    return torch.empty(delta.shape, device=delta.device, dtype=torch.float32, memory_format=torch.channels_last)
+
+
+def upsample_add_rows(
+    coarse: Tensor, delta: Tensor, *, align_corners: bool = False, out_dtype: torch.dtype | None = None
+) -> Tensor:
+    return _upsample_add_rows_op(coarse, delta)
 
 
 def _eligible_concat(features: Tensor, coarse: Tensor, *, coarse_first: bool = False) -> bool:
