@@ -41,7 +41,7 @@ RoMaV2: preloaded bidirectional forward, mega1500 setting (800² LR + 1024² HR)
 | dust3r | 103.4 / 97.3 | 30.6 / 28.7 | 20.6 / 23.4 | **20.4** / 26.4 |
 | ufm | 146.8 / 141.1 | 40.0 / 37.9 | **26.2** / 29.2 | 26.3 / 28.7 |
 | eloftr | 143.4 / 139.6 | 52.9 / 65.7 | **38.0** / 51.1 | 41.3 / 54.1 |
-| xoftr | 23.5 / 22.5 | 10.3 / 9.48 | **7.55** / fail | 7.74 / fail |
+| xoftr | 26.3 / 25.3 | 10.9 / 10.1 | **8.09** / 8.19 | 8.24 / 8.39 |
 | minima-loftr | 240.2 / 221.2 | 103.9 / **98.4** | 104.7 / 104.8 | 99.9 / 100.0 |
 
 ## Sparse extractors
@@ -50,26 +50,26 @@ RoMaV2: preloaded bidirectional forward, mega1500 setting (800² LR + 1024² HR)
 
 | model | fp32 | bf16 | int8 | fp8 |
 |---|---|---|---|---|
-| superpoint | 12.4 / 12.1 | 4.78 / 4.45 | 1.49 / **1.49** | 3.76 / 3.66 |
-| disk | 13.8 / 11.0 | 6.41 / 6.11 | **5.14** / 5.39 | 5.27 / 5.48 |
-| alike | 4.03 / 3.15 | 2.21 / **1.57** | 1.77 / fail | 1.93 / fail |
-| xfeat | 1.56 / 1.52 | 1.56 / 1.50 | 1.43 / fail | **1.42** / fail |
-| dedode | 174.6 / 115.2 | 54.4 / 50.9 | **30.2** / fail | → int8 / fail |
-| dedode-g | 532.5 / 460.6 | 128.2 / 121.0 | **65.7** / fail | 68.4 / fail |
-| dad | 462.2 / 416.4 | 111.8 / 106.7 | **49.8** / fail | 57.4 / fail |
-| ripe | 110.2 / 72.4 | 31.4 / fail | **18.8** / fail | 25.5 / fail |
-| ripepp | 109.6 / 76.4 | 32.9 / fail | **20.5** / fail | 26.6 / fail |
+| superpoint | 12.8 / 12.5 | 4.90 / 4.66 | 1.47 / **1.46** | 3.81 / 3.69 |
+| disk | 15.9 / 11.4 | 6.60 / 5.80 | 5.22 / **5.03** | 5.46 / 5.14 |
+| alike | 4.02 / 3.21 | 2.23 / **1.59** | 1.70 / 1.78 | 2.07 / 2.17 |
+| xfeat | 1.55 / 1.74 | 1.51 / 1.13 | 1.39 / **1.10** | 1.43 / 1.10 |
+| dedode | 191.2 / 125.8 | 59.5 / 44.2 | 32.9 / **26.8** | → int8 / → int8 |
+| dedode-g | 583.4 / 503.3 | 140.5 / 119.0 | 59.3 / 58.2 | 60.0 / **50.5** |
+| dad | 507.2 / 456.4 | 122.2 / 104.2 | 55.0 / **50.6** | 62.8 / 53.9 |
+| ripe | 120.7 / 80.1 | 33.7 / 26.4 | 20.9 / **17.8** | 28.0 / 19.8 |
+| ripepp | 120.4 / 78.1 | 33.2 / 25.8 | 22.5 / **17.9** | 28.9 / 19.6 |
 | aliked | 5.94 / 5.10 | 3.72 / **2.70** |  |  |
 | raco-aliked | 26.8 / 18.1 | 7.03 / **5.76** |  |  |
-| rdd | 68.7 / 61.0 | 31.8 / 25.3 |  | 26.5 / **22.8** |
-| traqpoint | 90.5 / 79.5 | 37.5 / 30.8 | 33.6 / 29.0 | 32.2 / **28.3** |
+| rdd | 74.5 / 64.6 | 34.2 / 27.5 |  | 28.8 / **24.8** |
+| traqpoint | 94.9 / 83.7 | 39.1 / 32.6 | 34.9 / 30.9 | 33.3 / **30.0** |
 | sift | **25.4** / - |  |  |  |
 | orb | **10.3** / - |  |  |  |
-| loma-b128 | 60.8 / 43.2 | 22.4 / 21.4 | **10.5** / fail | 17.3 / fail |
-| loma-b | 224.2 / 201.5 | 59.2 / 56.6 | **26.3** / fail | 31.6 / fail |
-| loma-r | 225.0 / 201.9 | 59.2 / 56.7 | **26.3** / fail | 31.6 / fail |
-| loma-l | 225.1 / 202.1 | 59.2 / 56.6 | **27.7** / fail | 31.6 / fail |
-| loma-g | 225.3 / 201.8 | 59.2 / 56.7 | **26.3** / fail | 31.6 / fail |
+| loma-b128 | 65.3 / 46.2 | 24.7 / 17.2 | 10.8 / **9.11** | 17.6 / 12.6 |
+| loma-b | 241.4 / 216.3 | 62.9 / 53.6 | 28.9 / 27.6 | 29.0 / **24.5** |
+| loma-r | 241.8 / 216.7 | 63.3 / 53.5 | **23.4** / 27.6 | 34.4 / 24.4 |
+| loma-l | 242.0 / 216.5 | 62.6 / 53.7 | 25.3 / 28.3 | 29.1 / **24.5** |
+| loma-g | 242.4 / 216.4 | 64.0 / 53.7 | **23.5** / 27.3 | 28.7 / 24.5 |
 | superpoint-superglue | 8.80 / 8.71 | 3.43 / 3.23 | **1.15** / 1.17 |  |
 | omniglue | 30.4 / 29.5 | 9.93 / 9.64 | **8.07** / 8.69 |  |
 
@@ -79,22 +79,22 @@ RoMaV2: preloaded bidirectional forward, mega1500 setting (800² LR + 1024² HR)
 
 | model | fp32 | bf16 | int8 | fp8 |
 |---|---|---|---|---|
-| superpoint-lightglue | 70.2 / 54.5 | 11.8 / 10.8 | **10.1** / 10.1 | → int8 / → int8 |
-| disk-lightglue | 57.7 / 57.3 | 11.7 / 11.2 | **9.77** / 9.99 | → int8 / → int8 |
-| xfeat-lightglue | 16.6 / 16.3 | 3.52 / **3.30** | → bf16 / → bf16 | → bf16 / → bf16 |
-| aliked-lightglue | 57.6 / 57.2 | 11.7 / 11.2 | **9.78** / 10.0 | → int8 / → int8 |
-| raco-aliked-lightglue | 57.7 / 57.4 | 11.7 / 11.1 | **9.81** / 10.0 | 10.2 / 17.8 |
-| rdd-lightglue | 57.9 / 57.4 | 11.7 / 13.5 | **9.89** / 10.1 | 10.3 / 17.9 |
-| ripepp-lightglue | 57.9 / 57.4 | **11.7** / - | 11.8 / - | → bf16 / - |
-| loma-b128 | 57.6 / 57.2 | 11.7 / 11.0 | **9.77** / - | 10.5 / - |
-| loma-b | 57.6 / 57.1 | 11.7 / 11.0 | **9.81** / - | 10.2 / - |
-| loma-r | 57.9 / 57.2 | 11.7 / 11.0 | **9.82** / - | 10.3 / - |
-| loma-l | 124.6 / 123.2 | 26.3 / 24.7 | **13.0** / - | 14.2 / - |
-| loma-g | 315.0 / 308.2 | 66.7 / 62.5 | **29.2** / - | 32.2 / - |
+| superpoint-lightglue | 62.3 / 59.8 | 13.3 / 11.0 | 10.5 / **10.4** | → int8 / → int8 |
+| disk-lightglue | 65.0 / 62.3 | 12.1 / 11.4 | **10.1** / 10.4 | → int8 / → int8 |
+| xfeat-lightglue | 19.1 / 18.0 | 3.55 / **3.21** | → bf16 / → bf16 | → bf16 / → bf16 |
+| aliked-lightglue | 64.7 / 62.5 | 12.3 / 11.3 | **10.1** / 10.3 | → int8 / → int8 |
+| raco-aliked-lightglue | 64.8 / 62.6 | 12.2 / 11.4 | **10.2** / 10.4 | 10.6 / 10.6 |
+| rdd-lightglue | 64.6 / 62.7 | 12.1 / 11.4 | 10.4 / **10.3** | 10.6 / 10.6 |
+| ripepp-lightglue | 63.9 / 60.7 | 12.2 / 11.5 | 12.2 / **11.5** | → bf16 / → bf16 |
+| loma-b128 | 61.5 / 60.6 | 12.0 / 11.6 | 10.2 / **7.68** | 11.0 / 23.0 |
+| loma-b | 61.2 / 60.9 | 12.1 / 11.5 | 10.2 / **8.04** | 10.7 / 26.2 |
+| loma-r | 61.0 / 60.9 | 12.1 / 11.6 | 10.2 / **7.68** | 10.7 / 24.7 |
+| loma-l | 133.2 / 132.4 | 28.7 / 27.5 | **13.5** / 13.6 | 14.7 / 25.5 |
+| loma-g | 338.4 / 327.8 | 71.9 / 67.6 | **32.0** / 32.0 | 35.1 / 35.0 |
 | superpoint-superglue | 6.72 / 6.81 | 2.81 / 2.92 | **1.81** / 4.21 |  |
 | omniglue | 7.57 / 7.50 | 3.96 / 3.96 | **3.04** / 6.53 |  |
-| rdd | 0.75 / 0.76 | 0.75 / **0.74** |  | 0.75 / 0.75 |
-| traqpoint | 0.75 / 0.76 | 0.75 / 0.75 | **0.74** / 0.75 | 0.75 / 0.75 |
+| rdd | **0.75** / 0.76 | 0.75 / 0.76 |  | 0.76 / 0.77 |
+| traqpoint | 0.78 / 0.77 | 0.77 / 0.77 | **0.76** / **0.76** | 0.77 / 0.77 |
 | orb | **0.29** / - |  |  |  |
 | sift | **0.89** / - |  |  |  |
 
@@ -104,18 +104,18 @@ One image pair: 2 x `extract` + the matcher's `match_features`, the column being
 
 | pipeline | fp32 | bf16 | int8 | fp8 |
 |---|---|---|---|---|
-| superpoint-lightglue | 99.5 / 78.5 | 21.3 / 19.7 | 19.6 / **19.0** | → int8 / → int8 |
-| disk-lightglue | 85.4 / 79.2 | 24.5 / 23.0 | **20.0** / 20.3 | → int8 / → int8 |
-| xfeat-lightglue | 19.7 / 19.4 | 6.59 / **6.27** | → bf16 / → bf16 | → bf16 / → bf16 |
-| aliked-lightglue | 69.5 / 67.4 | 18.9 / 16.7 | 17.1 / **15.4** | → int8 / → int8 |
-| raco-aliked-lightglue | 111.6 / 93.6 | 25.5 / 22.6 | 23.6 / **21.5** | 24.0 / 29.4 |
-| rdd-lightglue | 195.5 / 179.5 | 75.2 / 64.1 | 73.4 / 64.6 | **63.2** / 63.9 |
-| ripepp-lightglue | 277.4 / 201.5 | 72.9 / fail | **52.2** / fail | → bf16 / fail |
-| loma-b128 | 179.3 / 143.6 | 56.5 / 53.9 | **30.8** / fail | 45.0 / fail |
-| loma-b | 506.1 / 460.1 | 130.1 / 124.2 | **62.4** / fail | 73.5 / fail |
-| loma-r | 507.8 / 461.0 | 130.1 / 124.5 | **62.4** / fail | 73.5 / fail |
-| loma-l | 574.8 / 527.4 | 144.7 / 137.9 | **68.3** / fail | 77.4 / fail |
-| loma-g | 765.6 / 711.8 | 185.2 / 175.9 | **81.8** / fail | 95.4 / fail |
+| superpoint-lightglue | 91.7 / 85.0 | 23.0 / 20.1 | 20.2 / **19.5** | → int8 / → int8 |
+| disk-lightglue | 97.2 / 85.1 | 25.1 / 23.0 | 20.6 / **20.5** | → int8 / → int8 |
+| xfeat-lightglue | 22.2 / 21.7 | 6.57 / **5.43** | → bf16 / → bf16 | → bf16 / → bf16 |
+| aliked-lightglue | 77.2 / 72.9 | 19.6 / 16.8 | 17.5 / **15.8** | → int8 / → int8 |
+| raco-aliked-lightglue | 124.3 / 103.5 | 26.5 / 23.1 | 24.5 / **21.9** | 24.9 / 22.2 |
+| rdd-lightglue | 217.2 / 195.8 | 80.5 / 66.3 | 78.7 / 65.3 | 68.0 / **60.2** |
+| ripepp-lightglue | 308.3 / 215.9 | 78.3 / 63.1 | 57.0 / **47.4** | → bf16 / → bf16 |
+| loma-b128 | 192.1 / 153.1 | 61.4 / 46.0 | 31.8 / **25.9** | 46.2 / 48.2 |
+| loma-b | 544.1 / 493.5 | 137.9 / 118.7 | 68.0 / **63.3** | 68.7 / 75.1 |
+| loma-r | 544.7 / 494.2 | 138.6 / 118.7 | **57.0** / 62.9 | 79.5 / 73.5 |
+| loma-l | 617.2 / 565.5 | 153.9 / 134.8 | **64.2** / 70.2 | 73.0 / 74.4 |
+| loma-g | 823.3 / 760.7 | 199.8 / 175.0 | **79.0** / 86.7 | 92.5 / 84.0 |
 | superpoint-superglue | 24.3 / 24.2 | 9.67 / 9.38 | **4.10** / 6.55 |  |
 | omniglue | 68.3 / 66.6 | 23.8 / 23.2 | **19.2** / 23.9 |  |
 
@@ -141,20 +141,10 @@ One MegaDepth pair, 512x512 descriptor: `match_keypoints` with 2048 RDD keypoint
 
 ## Compile failures
 
-The `fail` cells record crashes on `sm_120` with torch 2.11 during Dynamo tracing or Inductor scheduling, before GPU
-code generation. On every CUDA architecture, `flashim.load(..., engine="compile")` selects `eager` for these
-configurations before loading weights. The guard applies to the measured torch minor and to older and newer versions
-until a repeat measurement shows that compilation succeeds and the entry is removed. The first
-request for each affected combination logs a warning. `model.build_report.fallbacks` records the change on every build.
-`strict=True` raises a `ValueError` with the reason. A pipeline requested with `engine="compile"` falls back as a
-whole when its extractor needs eager. For `ripepp-lightglue`, requesting `fp8` builds the pipeline's `int8` preset
-(`int8` extractor, `bf16` matcher) before the engine guard runs. The latency tables retain the original compile results.
-
-- **INT8 / FP8 sparse extractors, LoMa and RIPE++** (`alike`, `xfeat`, `dedode`, `dedode-g`, `dad`, `ripe`, `ripepp`,
-  `loma-*`, `xoftr`; `int8` and `fp8`, and `ripepp-lightglue` `int8`): Dynamo rejects the autotuned INT8 or MXFP8
-  convolution kernels (`AssertionError: ListVariable ... is already tracked for mutation`, torch 2.11).
-- **`ripe`, `ripepp`, `ripepp-lightglue`** (`bf16`; `fp32` compiles): `InductorError: KeyError` in the Inductor scheduler
-  (torch 2.11).
+None on `sm_120` with torch 2.11: wrapping the Triton `resample` and `@triton.autotune` quantized `conv` kernels in
+`torch.library.custom_op` (PR #38) resolved both the Dynamo autotune-conv failures (`alike`, `xfeat`, `dedode`,
+`dedode-g`, `dad`, `ripe`, `ripepp`, `loma-*`, `xoftr`) and the Inductor scheduler failures on `ripe` / `ripepp`
+`bf16`. Every model in the tables above compiles cleanly with `engine="compile"`.
 
 ## Accuracy
 

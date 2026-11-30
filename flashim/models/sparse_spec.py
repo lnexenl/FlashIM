@@ -72,13 +72,20 @@ def _fused_bf16_blocks(prefixes: Sequence[str]):
 
 def _cuda_graph(model: nn.Module, ctx: BuildContext) -> int | str:
     """Eager / compile engines (bf16 / int8 / fp8): replay the static-shape dense trunk from a per-shape CUDA graph
-    (:attr:`SparseExtractor.graphs`); bit-identical to eager/compile, eliminates Python / Triton dispatch overhead."""
+    (:attr:`SparseExtractor.graphs`); bit-identical to eager/compile, eliminates Python / Triton dispatch overhead.
+    Skipped when any active attention module uses an impl that is not CUDA-graph safe (e.g. unpatched SageAttention)."""
     if ctx.config.precision.compute_dtype == "fp32":
         return "skipped: fp32"
     if ctx.config.engine.kind not in ("eager", "compile"):
         return f"skipped: engine {ctx.config.engine.kind}"
     if not ctx.platform.supports(Feature.CUDA_GRAPHS):
         return f"skipped: no CUDA graphs on {ctx.platform.describe()}"
+    from flashim.models.lightglue.model import sdpa_graph_safe
+
+    impls = {impl for m in model.modules() if isinstance((impl := getattr(m, "sdpa_impl", None)), str)}
+    unsafe = [impl for impl in sorted(impls) if not sdpa_graph_safe(impl, model.device)]
+    if unsafe:
+        return f"skipped: {', '.join(unsafe)} not CUDA-graph safe"
     model.graphs = int(ctx.option("cuda_graphs", 4))
     return model.graphs
 
