@@ -76,7 +76,51 @@ def _fuse_query_projections(model: nn.Module, ctx: BuildContext) -> int:
     return model.fused_query_projections
 
 
-_BASE = {"optimize": {"passes": ["fold_batchnorm", "fold_convnext_gamma", "channels_last", "fuse_query_projections"]}}
+def _fused_dynamic_convnext(model: TraqPoint, ctx: BuildContext) -> int | str:
+    """int8/fp8: fuse LN+quantize, GELU+quantize, and residual add in DynamicInt8Linear ConvNeXt stages 2-3."""
+    if ctx.config.precision.quant not in ("int8", "fp8"):
+        return "skipped: not quantized"
+    from flashim.quant.methods.int8_linear import DynamicInt8Linear
+
+    count = 0
+    for block in model.backbone.modules():
+        if (
+            isinstance(block, ConvNeXtBlock)
+            and block.gamma is None
+            and isinstance(block.pwconv1, DynamicInt8Linear)
+            and isinstance(block.pwconv2, DynamicInt8Linear)
+        ):
+            block.fused_dynamic_int8 = True
+            count += 1
+    return count or "skipped: no dynamic INT8 ConvNeXt blocks"
+
+
+def _cuda_graph(model: TraqPoint, ctx: BuildContext) -> int | str:
+    """Eager / compile engines (bf16 / int8 / fp8): replay fixed-shape extract from a per-shape CUDA graph."""
+    from flashim.platforms import Feature
+
+    if ctx.config.precision.compute_dtype == "fp32":
+        return "skipped: fp32"
+    if ctx.config.engine.kind not in ("eager", "compile"):
+        return f"skipped: engine {ctx.config.engine.kind}"
+    if not ctx.platform.supports(Feature.CUDA_GRAPHS):
+        return f"skipped: no CUDA graphs on {ctx.platform.describe()}"
+    model.graphs = int(ctx.option("cuda_graphs", 4))
+    return model.graphs
+
+
+_BASE = {
+    "optimize": {
+        "passes": [
+            "fold_batchnorm",
+            "fold_convnext_gamma",
+            "channels_last",
+            "fuse_query_projections",
+            "fused_dynamic_convnext",
+            "cuda_graph",
+        ]
+    }
+}
 _BF16 = {"extends": "fp32", "precision": {"compute_dtype": "bf16"}}
 
 PRESETS = {
@@ -109,6 +153,13 @@ SPEC = ModelSpec(
         ),
         "fuse_query_projections": Pass(
             _fuse_query_projections, description="one GEMM for sampling offsets + attention weights (non-quantized)"
+        ),
+        "fused_dynamic_convnext": Pass(
+            _fused_dynamic_convnext,
+            description="int8/fp8: fuse LN+quant, GELU+quant, and residual epilogue in dynamic INT8 ConvNeXt blocks",
+        ),
+        "cuda_graph": Pass(
+            _cuda_graph, description="bf16/int8/fp8: static-shape extract replayed from one CUDA graph per input shape"
         ),
     },
     engines={"eager": EngineSpec(), "compile": EngineSpec(COMPILE_REGIONS, recompile_limit=64)},
