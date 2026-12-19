@@ -576,9 +576,12 @@ class FlexGlue(ImageMatcher, nn.Module):
             )
         is_covisible = score >= cfg.min_covisibility
         threshold = cfg.filter_threshold if threshold is None else threshold
-        return self._sparse_matches(kpts, kpts_r, p2d_r, conf, inside, is_covisible, threshold, resized_wh)
+        return self._sparse_matches(
+            kpts, kpts_r, p2d_r, conf, inside, is_covisible, threshold, resized_wh, covisibility=score[0]
+        )
 
-    def _sparse_matches(self, kpts, kpts_r, p2d_r, conf, inside, is_covisible, threshold, resized_wh) -> Matches:
+    def _sparse_matches(self, kpts, kpts_r, p2d_r, conf, inside, is_covisible, threshold, resized_wh,
+                        covisibility: Tensor | None = None) -> Matches:
         """Mutual nearest neighbours of keypoints and predicted points, gated and confidence-filtered — all in the
         descriptor's resized pixel frame (upstream's ``sparse_matches`` / ``gate_points``)."""
         cfg = self.config
@@ -598,7 +601,7 @@ class FlexGlue(ImageMatcher, nn.Module):
         if cfg.max_distance_px > 0:  # dist in resized pixels of the (shared) descriptor frame
             keep &= dist < cfg.max_distance_px
         ia, ib = ia_cand[keep], ib_cand[keep]
-        return Matches(kpts[0][ia], kpts[1][ib], scores[keep], ia, ib)
+        return Matches(kpts[0][ia], kpts[1][ib], scores[keep], ia, ib, covisibility=covisibility)
 
     def _match(self, img_a: ImageLike, img_b: ImageLike, *, resize: int | None, max_matches: int | None,
                threshold: float | None, generator: torch.Generator | None = None) -> Matches:
@@ -661,4 +664,4 @@ class FlexGlue(ImageMatcher, nn.Module):
         kpts1 = torch.cat([warp01, src[1]])
         sample_scores = scores[0].gather(0, idx)
         keep = sample_scores > 0
-        return Matches(kpts0[idx][keep], kpts1[idx][keep], sample_scores[keep])
+        return Matches(kpts0[idx][keep], kpts1[idx][keep], sample_scores[keep], covisibility=score[0])
