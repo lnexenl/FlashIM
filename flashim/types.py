@@ -59,7 +59,8 @@ class Matches:
     pixel center); ``confidence``: ``[N]``, the
     model's own match score. Detector/descriptor models also return ``indices_A`` / ``indices_B`` into the keypoints
     of ``features_A`` / ``features_B`` (every keypoint of each image; ``None`` from ``match_features``, whose caller
-    has them); dense models attach their full prediction as ``dense``.
+    has them); dense models attach their full prediction as ``dense``; models that predict a pair-level
+    covisibility score in ``[0, 1]`` (e.g. FlexGlue) attach it as ``covisibility`` (0-D FP32 tensor).
     """
 
     keypoints_A: Tensor
@@ -70,6 +71,7 @@ class Matches:
     features_A: SparseFeatures | None = None
     features_B: SparseFeatures | None = None
     dense: DenseMatchResult | None = None
+    covisibility: Tensor | None = None
 
     def __len__(self) -> int:
         return self.keypoints_A.shape[0]

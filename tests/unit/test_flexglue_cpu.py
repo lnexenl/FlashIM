@@ -262,3 +262,29 @@ def test_cuda_graph_pass_guards():
     assert not model.descriptor_graph
     assert apply(model, SimpleNamespace(config=cfg_eager, platform=plat_yes)) == "descriptor"
     assert model.descriptor_graph
+
+
+def test_match_and_match_keypoints_return_covisibility(monkeypatch):
+    torch.manual_seed(0)
+    model = FlexGlue(dataclasses.replace(SMALL, describe_resize=(32, 32))).eval()
+    for p in model.parameters():
+        torch.nn.init.normal_(p, std=0.02)
+    f0, f1 = torch.randn(1, SMALL.input_dim, 4, 4), torch.randn(1, SMALL.input_dim, 4, 4)
+    monkeypatch.setattr(model, "_encode_pair", lambda images: [f0, f1])
+    img_a, img_b = torch.rand(1, 3, 32, 32), torch.rand(1, 3, 32, 32)
+    kpts_a = torch.rand(10, 2) * 32
+    kpts_b = torch.rand(10, 2) * 32
+    with torch.no_grad():
+        _, expected_score, _, _ = model.decode_pair(f0, f1)
+    dense = model.match(img_a, img_b, max_matches=16)
+    sparse = model.match_keypoints(img_a, kpts_a, img_b, kpts_b)
+    for res in (dense, sparse):
+        assert res.covisibility is not None
+        assert res.covisibility.ndim == 0 and res.covisibility.dtype == torch.float32
+        assert torch.allclose(res.covisibility, expected_score[0])
+        assert 0.0 <= float(res.covisibility) <= 1.0
+    # Even when gated out by min_covisibility, the pair's covisibility score is still returned.
+    model.config = dataclasses.replace(model.config, min_covisibility=1.1)
+    gated = model.match_keypoints(img_a, kpts_a, img_b, kpts_b)
+    assert len(gated) == 0 and gated.covisibility is not None
+    assert torch.allclose(gated.covisibility, expected_score[0])
