@@ -83,8 +83,37 @@ class RIPEPP(sparse.SparseExtractor):
         out, features = self.net(self.normalize(image), return_features=True)
         return out.float(), features
 
+    def _detect_fixed_k(self, image: Tensor, top_k: int) -> tuple[Tensor, Tensor, Tensor]:
+        h, w = image.shape[-2:]
+        heat, features = self.heatmap(image)
+        if self.nms_size > 0:
+            keep = (heat == F.max_pool2d(heat, self.nms_size, 1, self.nms_size // 2)) & (heat > self.threshold)
+        else:
+            keep = heat > self.threshold
+        neg_inf = device_constant([-float("inf")], heat, torch.float32)[0]
+        masked = torch.where(keep, heat, neg_inf)
+        scores, flat = torch.topk(masked.view(-1), top_k, dim=0, sorted=True)
+        ys, xs = flat // w, flat % w
+        keypoints = torch.stack((xs, ys), -1).float()
+        if self.subpixel_sampling and self.nms_size > 0:
+            k = self.nms_size
+            pad = k // 2
+            steps = torch.arange(k, device=heat.device)
+            padded = F.pad(heat[0, 0], (pad,) * 4)
+            patches = padded[(ys[:, None] + steps)[:, :, None], (xs[:, None] + steps)[:, None, :]].reshape(-1, k * k).t()
+            offsets = torch.stack(torch.meshgrid(steps - pad, steps - pad, indexing="ij"), -1)
+            offsets = offsets.reshape(k * k, 2).flip(-1).float()
+            keypoints = keypoints + torch.einsum("kn,kd->nd", (patches / self.sub_pixel_temp).softmax(0), offsets)
+        scores = torch.where(scores.isfinite(), scores / heat.max().clamp_min(1e-12), scores.new_zeros(()))
+        return keypoints, scores, self._describe(features, keypoints, h, w)
+
     def detect(self, image: Tensor, top_k: int | None) -> tuple[Tensor, Tensor, Tensor]:
         h, w = image.shape[-2:]
+        if image.is_cuda and top_k is not None and 0 < top_k < h * w:
+            kpts, scores, desc = self._run_graphed("detect", self._detect_fixed_k, image, top_k)
+            if self.graphs:
+                return kpts.clone(), scores.clone(), desc.clone()
+            return kpts, scores, desc
         heat, features = self.heatmap(image)
         if self.nms_size > 0:
             keep = (heat == F.max_pool2d(heat, self.nms_size, 1, self.nms_size // 2)) & (heat > self.threshold)

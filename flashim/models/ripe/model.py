@@ -52,8 +52,25 @@ class RIPE(sparse.SparseExtractor):
         out, features = self.net(x, return_features=True)
         return out.float(), features
 
+    def _detect_fixed_k(self, image: Tensor, top_k: int) -> tuple[Tensor, Tensor, Tensor]:
+        h, w = image.shape[-2:]
+        heat, features = self.heatmap(image)
+        keep = (heat == F.max_pool2d(heat, 3, 1, 1)) & (heat > self.threshold)
+        neg_inf = device_constant([-float("inf")], heat, torch.float32)[0]
+        masked = torch.where(keep, heat, neg_inf)
+        scores, flat = torch.topk(masked.view(-1), top_k, dim=0, sorted=True)
+        ys, xs = flat // w, flat % w
+        keypoints = torch.stack((xs, ys), -1).float()
+        scores = torch.where(scores.isfinite(), scores / heat.max().clamp_min(1e-12), scores.new_zeros(()))
+        return keypoints, scores, self._describe(features, keypoints, h, w)
+
     def detect(self, image: Tensor, top_k: int | None) -> tuple[Tensor, Tensor, Tensor]:
         h, w = image.shape[-2:]
+        if image.is_cuda and top_k is not None and 0 < top_k < h * w:
+            kpts, scores, desc = self._run_graphed("detect", self._detect_fixed_k, image, top_k)
+            if self.graphs:
+                return kpts.clone(), scores.clone(), desc.clone()
+            return kpts, scores, desc
         heat, features = self.heatmap(image)
         keep = (heat == F.max_pool2d(heat, 3, 1, 1)) & (heat > self.threshold)
         ys, xs = keep[0, 0].nonzero(as_tuple=True)
