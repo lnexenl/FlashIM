@@ -12,168 +12,220 @@ from flashim import ops
 from flashim.ops._registry import DeviceSpec
 from flashim.platforms import Feature
 
-# -- InstanceNorm2d + PReLU (NCHW input path) ---------------------------------------------------------
+# -- InstanceNorm2d + PReLU (one program per channel plane, either input layout) -----------------------
+#
+# Short rows (``S <= _IN_ROW_MAX``) run as one program per ``(b, c)`` plane that reduces the row in
+# block-reduce registers and normalizes + PReLU in the same program: one read and one write when the row fits
+# in one block (``S <= BLOCK``), otherwise a re-read of the row from L2 for the apply sweep. Longer rows are
+# starved of programs that way, so they split each plane over ``_IN_SPLIT_BLOCK``-element slices: a stats
+# kernel writes per-slice ``(sum, sumsq)`` partials and an apply kernel block-reduces the ``NSP`` partials of
+# its plane in registers.
+# A single channel's row is strided in NHWC, which only pays off while the whole plane is in L2, so long NHWC
+# planes keep the per-pixel tile kernels (coalesced channel vectors) instead.
 
 
 @triton.jit
-def _in_stats_nchw_kernel(
-    x_ptr, cnt_ptr, mean_ptr, m2_ptr, S, G,
-    BLOCK: tl.constexpr,
+def _in_prelu_row_kernel(
+    x_ptr, w_ptr, out_ptr, C, S, eps,
+    BLOCK: tl.constexpr, SINGLE: tl.constexpr, IN_NHWC: tl.constexpr, OUT_NHWC: tl.constexpr,
 ):
-    """Pass 1 (NCHW): program ``(g, bc)`` computes exact Welford ``(count, mean, m2)`` over chunk ``g`` of plane ``bc``."""
-    g = tl.program_id(0)
-    bc = tl.program_id(1)
-    chunk = tl.cdiv(S, G)
-    start = g * chunk
-    end = tl.minimum(start + chunk, S)
-    base = x_ptr + bc.to(tl.int64) * S
+    """Program ``bc = b * C + c`` reduces its whole plane in block-reduce registers, then normalizes + PReLU.
 
-    count = 0.0
-    mean = 0.0
-    m2 = 0.0
-    for off in range(start, end, BLOCK):
-        idx = off + tl.arange(0, BLOCK)
-        mask = idx < end
-        val = tl.load(base + idx, mask=mask, other=0.0).to(tl.float32)
-        bn = tl.sum(mask.to(tl.float32), axis=0)
-        bm = tl.sum(val, axis=0) / tl.maximum(bn, 1.0)
-        diff = tl.where(mask, val - bm, 0.0)
-        bm2 = tl.sum(diff * diff, axis=0)
-        new_count = count + bn
-        delta = bm - mean
-        mean = tl.where(new_count > 0.0, mean + delta * (bn / tl.maximum(new_count, 1.0)), 0.0)
-        m2 = m2 + bm2 + delta * delta * (count * bn / tl.maximum(new_count, 1.0))
-        count = new_count
-
-    slot = bc * G + g
-    tl.store(cnt_ptr + slot, count)
-    tl.store(mean_ptr + slot, mean)
-    tl.store(m2_ptr + slot, m2)
-
-
-@triton.jit
-def _in_prelu_nchw_kernel(
-    x_ptr, w_ptr, cnt_ptr, mean_ptr, m2_ptr, out_ptr, C, S, eps,
-    G: tl.constexpr, BLOCK: tl.constexpr, OUT_NHWC: tl.constexpr,
-):
-    """Pass 2 (NCHW input): merges ``G`` partials in registers, normalizes + PReLU, writes NCHW or NHWC."""
-    pid_s = tl.program_id(0)
-    bc = tl.program_id(1)
-    b = bc // C
+    ``SINGLE`` (``S <= BLOCK``) keeps the row in registers; otherwise the row is looped over and re-read for
+    each of the stats / apply sweeps (L2-resident).
+    """
+    bc = tl.program_id(0)
     c = bc % C
+    b = bc // C
+    xs: tl.constexpr = C if IN_NHWC else 1
+    os_: tl.constexpr = C if OUT_NHWC else 1
+    x_base = x_ptr + bc.to(tl.int64) * S if not IN_NHWC else x_ptr + (b.to(tl.int64) * S * C + c)
+    out_base = out_ptr + bc.to(tl.int64) * S if not OUT_NHWC else out_ptr + (b.to(tl.int64) * S * C + c)
+    n = tl.maximum(S.to(tl.float32), 1.0)
 
-    gs = tl.arange(0, G)
-    base_slot = bc * G + gs
-    cnt = tl.load(cnt_ptr + base_slot)
-    m = tl.load(mean_ptr + base_slot)
-    m2 = tl.load(m2_ptr + base_slot)
-    total = tl.sum(cnt, axis=0)
-    mean = tl.sum(cnt * m, axis=0) / tl.maximum(total, 1.0)
-    dm = m - mean
-    var = tl.sum(m2 + cnt * dm * dm, axis=0) / tl.maximum(total, 1.0)
+    if SINGLE:
+        idx = tl.arange(0, BLOCK)
+        mask = idx < S
+        val = tl.load(x_base + idx * xs, mask=mask, other=0.0).to(tl.float32)
+        mean = tl.sum(val, axis=0) / n
+        diff = tl.where(mask, val - mean, 0.0)
+        var = tl.sum(diff * diff, axis=0) / n
+    else:
+        acc = 0.0
+        acc2 = 0.0
+        for off in range(0, S, BLOCK):
+            idx = off + tl.arange(0, BLOCK)
+            val = tl.load(x_base + idx * xs, mask=idx < S, other=0.0).to(tl.float32)
+            acc += tl.sum(val, axis=0)
+            acc2 += tl.sum(val * val, axis=0)
+        mean = acc / n
+        var = acc2 / n - mean * mean
+
     # Inductor passes Python float scalars as fp64; cast to fp32 so sqrt_rn/div_rn stay fp32 under torch.compile.
-    inv_std = tl.math.div_rn(1.0, tl.math.sqrt_rn(var + tl.cast(eps, tl.float32)))
+    inv_std = tl.math.div_rn(1.0, tl.math.sqrt_rn(tl.maximum(var, 0.0) + tl.cast(eps, tl.float32)))
     w = tl.load(w_ptr + c).to(tl.float32)
 
-    idx = pid_s * BLOCK + tl.arange(0, BLOCK)
-    mask = idx < S
-    val = tl.load(x_ptr + bc.to(tl.int64) * S + idx, mask=mask, other=0.0).to(tl.float32)
+    if SINGLE:
+        # Match unfused nn.InstanceNorm2d -> nn.PReLU intermediate rounding (no-op for FP32).
+        y = ((val - mean) * inv_std).to(out_ptr.dtype.element_ty).to(tl.float32)
+        y = tl.where(y > 0.0, y, y * w)
+        tl.store(out_base + idx * os_, y.to(out_ptr.dtype.element_ty), mask=mask)
+    else:
+        for off in range(0, S, BLOCK):
+            idx = off + tl.arange(0, BLOCK)
+            mask = idx < S
+            val = tl.load(x_base + idx * xs, mask=mask, other=0.0).to(tl.float32)
+            y = ((val - mean) * inv_std).to(out_ptr.dtype.element_ty).to(tl.float32)
+            y = tl.where(y > 0.0, y, y * w)
+            tl.store(out_base + idx * os_, y.to(out_ptr.dtype.element_ty), mask=mask)
+
+
+@triton.jit
+def _in_row_stats_kernel(x_ptr, part_ptr, C, S, BLOCK: tl.constexpr, NSP: tl.constexpr,
+                         IN_NHWC: tl.constexpr):
+    """Program ``(bc, k)`` writes the ``(sum, sumsq)`` of slice ``k`` of plane ``bc``; slices past ``S`` write 0."""
+    pid = tl.program_id(0)
+    bc = pid // NSP
+    start = (pid % NSP) * BLOCK
+    end = tl.minimum(start + BLOCK, S)
+    xs: tl.constexpr = C if IN_NHWC else 1
+    base = x_ptr + bc.to(tl.int64) * S if not IN_NHWC else x_ptr + ((bc // C).to(tl.int64) * S * C + bc % C)
+    idx = start + tl.arange(0, BLOCK)
+    val = tl.load(base + idx * xs, mask=idx < end, other=0.0).to(tl.float32)
+    slot = bc * NSP * 2 + pid % NSP
+    tl.store(part_ptr + slot, tl.sum(val, axis=0))
+    tl.store(part_ptr + slot + NSP, tl.sum(val * val, axis=0))
+
+
+@triton.jit
+def _in_row_apply_kernel(x_ptr, w_ptr, part_ptr, out_ptr, C, S, eps,
+                         BLOCK: tl.constexpr, NSP: tl.constexpr,
+                         IN_NHWC: tl.constexpr, OUT_NHWC: tl.constexpr):
+    """Normalizes + PReLU slice ``k`` of plane ``bc`` after block-reducing its ``NSP`` stat partials."""
+    pid = tl.program_id(0)
+    bc = pid // NSP
+    c = bc % C
+    slots = bc * NSP * 2 + tl.arange(0, NSP)
+    n = tl.maximum(S.to(tl.float32), 1.0)
+    mean = tl.sum(tl.load(part_ptr + slots), axis=0) / n
+    var = tl.sum(tl.load(part_ptr + slots + NSP), axis=0) / n - mean * mean
+    # Inductor passes Python float scalars as fp64; cast to fp32 so sqrt_rn/div_rn stay fp32 under torch.compile.
+    inv_std = tl.math.div_rn(1.0, tl.math.sqrt_rn(tl.maximum(var, 0.0) + tl.cast(eps, tl.float32)))
+    w = tl.load(w_ptr + c).to(tl.float32)
+
+    start = (pid % NSP) * BLOCK
+    end = tl.minimum(start + BLOCK, S)
+    xs: tl.constexpr = C if IN_NHWC else 1
+    os_: tl.constexpr = C if OUT_NHWC else 1
+    x_base = x_ptr + bc.to(tl.int64) * S if not IN_NHWC else x_ptr + ((bc // C).to(tl.int64) * S * C + c)
+    out_base = out_ptr + bc.to(tl.int64) * S if not OUT_NHWC else out_ptr + ((bc // C).to(tl.int64) * S * C + c)
+    idx = start + tl.arange(0, BLOCK)
+    mask = idx < end
+    val = tl.load(x_base + idx * xs, mask=mask, other=0.0).to(tl.float32)
     # Match unfused nn.InstanceNorm2d -> nn.PReLU intermediate rounding (no-op for FP32).
     y = ((val - mean) * inv_std).to(out_ptr.dtype.element_ty).to(tl.float32)
     y = tl.where(y > 0.0, y, y * w)
-    if OUT_NHWC:
-        out_off = (b.to(tl.int64) * S + idx.to(tl.int64)) * C + c
-    else:
-        out_off = bc.to(tl.int64) * S + idx
-    tl.store(out_ptr + out_off, y.to(out_ptr.dtype.element_ty), mask=mask)
+    tl.store(out_base + idx * os_, y.to(out_ptr.dtype.element_ty), mask=mask)
 
 
-# -- InstanceNorm2d + PReLU (NHWC input path) ---------------------------------------------------------
+# -- InstanceNorm2d + PReLU (pixel tiles): one program per ``(pixel chunk, b)`` over all channels -----------
+#
+# A single channel's row is a strided gather in NHWC and an NHWC store is a scatter from a row, so tiles keep
+# whichever axis is contiguous innermost and transpose once when input and output layouts differ.
 
 
 @triton.jit
-def _in_stats_nhwc_kernel(
-    x_ptr, cnt_ptr, mean_ptr, m2_ptr, C, S, G,
-    BLOCK_P: tl.constexpr, BLOCK_C: tl.constexpr,
+def _in_tile_stats_kernel(
+    x_ptr, sum_ptr, sq_ptr, C, S,
+    BLOCK_P: tl.constexpr, BLOCK_C: tl.constexpr, IN_NHWC: tl.constexpr, G: tl.constexpr,
 ):
-    """Pass 1 (NHWC): program ``(g, b)`` reduces all ``C`` channels over pixel chunk ``g`` with coalesced channel loads."""
+    """Program ``(g, b)`` writes the per-channel ``(sum, sumsq)`` of pixel chunk ``g``."""
     g = tl.program_id(0)
     b = tl.program_id(1)
     chunk = tl.cdiv(S, G)
     start = g * chunk
     end = tl.minimum(start + chunk, S)
-    base = x_ptr + b.to(tl.int64) * S * C
-
     cs = tl.arange(0, BLOCK_C)
     c_mask = cs < C
-    count = 0.0
-    mean = tl.zeros((BLOCK_C,), dtype=tl.float32)
-    m2 = tl.zeros((BLOCK_C,), dtype=tl.float32)
+    acc = tl.zeros((BLOCK_C,), dtype=tl.float32)
+    acc_sq = tl.zeros((BLOCK_C,), dtype=tl.float32)
 
     for off in range(start, end, BLOCK_P):
         ps = off + tl.arange(0, BLOCK_P)
         p_mask = ps < end
-        bn = tl.sum(p_mask.to(tl.float32), axis=0)
-        val = tl.load(base + ps[:, None].to(tl.int64) * C + cs[None, :],
-                      mask=p_mask[:, None] & c_mask[None, :], other=0.0).to(tl.float32)
-        bm = tl.sum(val, axis=0) / tl.maximum(bn, 1.0)
-        diff = tl.where(p_mask[:, None], val - bm[None, :], 0.0)
-        bm2 = tl.sum(diff * diff, axis=0)
-        new_count = count + bn
-        delta = bm - mean
-        mean = tl.where(new_count > 0.0, mean + delta * (bn / tl.maximum(new_count, 1.0)), 0.0)
-        m2 = m2 + bm2 + delta * delta * (count * bn / tl.maximum(new_count, 1.0))
-        count = new_count
+        if IN_NHWC:  # tile ``[BLOCK_P, BLOCK_C]``: channels are contiguous
+            val = tl.load(x_ptr + (b.to(tl.int64) * S + ps[:, None].to(tl.int64)) * C + cs[None, :],
+                          mask=p_mask[:, None] & c_mask[None, :], other=0.0).to(tl.float32)
+            acc += tl.sum(val, axis=0)
+            acc_sq += tl.sum(val * val, axis=0)
+        else:  # tile ``[BLOCK_C, BLOCK_P]``: pixels are contiguous
+            val = tl.load(x_ptr + (b.to(tl.int64) * C + cs[:, None].to(tl.int64)) * S + ps[None, :],
+                          mask=c_mask[:, None] & p_mask[None, :], other=0.0).to(tl.float32)
+            acc += tl.sum(val, axis=1)
+            acc_sq += tl.sum(val * val, axis=1)
 
-    tl.store(cnt_ptr + b * G + g, count)
     slot = (b * G + g) * C + cs
-    tl.store(mean_ptr + slot, mean, mask=c_mask)
-    tl.store(m2_ptr + slot, m2, mask=c_mask)
+    tl.store(sum_ptr + slot, acc, mask=c_mask)
+    tl.store(sq_ptr + slot, acc_sq, mask=c_mask)
 
 
 @triton.jit
-def _in_prelu_nhwc_kernel(
-    x_ptr, w_ptr, cnt_ptr, mean_ptr, m2_ptr, out_ptr, C, S, eps,
-    G: tl.constexpr, BLOCK_P: tl.constexpr, BLOCK_C: tl.constexpr, OUT_NHWC: tl.constexpr,
+def _in_tile_apply_kernel(
+    x_ptr, w_ptr, sum_ptr, sq_ptr, out_ptr, C, S, eps,
+    G: tl.constexpr, BLOCK_P: tl.constexpr, BLOCK_C: tl.constexpr,
+    IN_NHWC: tl.constexpr, OUT_NHWC: tl.constexpr,
 ):
-    """Pass 2 (NHWC input): merges ``G`` partials per channel, normalizes + PReLU, writes NHWC or NCHW (both coalesced!)."""
+    """Normalizes + PReLU one pixel tile after block-reducing the ``G`` stat partials of every channel."""
     pid_p = tl.program_id(0)
     b = tl.program_id(1)
     cs = tl.arange(0, BLOCK_C)
     c_mask = cs < C
     gs = tl.arange(0, G)
 
-    cnt = tl.load(cnt_ptr + b * G + gs)  # [G]
-    total = tl.sum(cnt, axis=0)
     slots = (b * G + gs[:, None]) * C + cs[None, :]
-    m = tl.load(mean_ptr + slots, mask=c_mask[None, :], other=0.0)  # [G, BLOCK_C]
-    m2 = tl.load(m2_ptr + slots, mask=c_mask[None, :], other=0.0)
-    mean = tl.sum(cnt[:, None] * m, axis=0) / tl.maximum(total, 1.0)  # [BLOCK_C]
-    dm = m - mean[None, :]
-    var = tl.sum(m2 + cnt[:, None] * dm * dm, axis=0) / tl.maximum(total, 1.0)
-    inv_std = tl.math.div_rn(1.0, tl.math.sqrt_rn(var + tl.cast(eps, tl.float32)))
+    n = tl.maximum(S.to(tl.float32), 1.0)
+    mean = tl.sum(tl.load(sum_ptr + slots, mask=c_mask[None, :], other=0.0), axis=0) / n
+    var = tl.sum(tl.load(sq_ptr + slots, mask=c_mask[None, :], other=0.0), axis=0) / n - mean * mean
+    # Inductor passes Python float scalars as fp64; cast to fp32 so sqrt_rn/div_rn stay fp32 under torch.compile.
+    inv_std = tl.math.div_rn(1.0, tl.math.sqrt_rn(tl.maximum(var, 0.0) + tl.cast(eps, tl.float32)))
     w = tl.load(w_ptr + cs, mask=c_mask, other=0.0).to(tl.float32)
 
     ps = pid_p * BLOCK_P + tl.arange(0, BLOCK_P)
     p_mask = ps < S
-    ok = p_mask[:, None] & c_mask[None, :]
-    val = tl.load(x_ptr + (b.to(tl.int64) * S + ps[:, None].to(tl.int64)) * C + cs[None, :],
-                  mask=ok, other=0.0).to(tl.float32)
-    # Match unfused nn.InstanceNorm2d -> nn.PReLU intermediate rounding (no-op for FP32).
-    y = ((val - mean[None, :]) * inv_std[None, :]).to(out_ptr.dtype.element_ty).to(tl.float32)
-    y = tl.where(y > 0.0, y, y * w[None, :])
-    if OUT_NHWC:
-        out_off = (b.to(tl.int64) * S + ps[:, None].to(tl.int64)) * C + cs[None, :]
+    if IN_NHWC:
+        val = tl.load(x_ptr + (b.to(tl.int64) * S + ps[:, None].to(tl.int64)) * C + cs[None, :],
+                      mask=p_mask[:, None] & c_mask[None, :], other=0.0).to(tl.float32)
     else:
-        out_off = (b.to(tl.int64) * C + cs[None, :].to(tl.int64)) * S + ps[:, None].to(tl.int64)
+        val = tl.load(x_ptr + (b.to(tl.int64) * C + cs[:, None].to(tl.int64)) * S + ps[None, :],
+                      mask=c_mask[:, None] & p_mask[None, :], other=0.0).to(tl.float32)
+    # Match unfused nn.InstanceNorm2d -> nn.PReLU intermediate rounding (no-op for FP32).
+    if IN_NHWC:
+        y = ((val - mean[None, :]) * inv_std[None, :]).to(out_ptr.dtype.element_ty).to(tl.float32)
+        y = tl.where(y > 0.0, y, y * w[None, :])
+    else:
+        y = ((val - mean[:, None]) * inv_std[:, None]).to(out_ptr.dtype.element_ty).to(tl.float32)
+        y = tl.where(y > 0.0, y, y * w[:, None])
+    if IN_NHWC == OUT_NHWC:
+        if IN_NHWC:
+            out_off = (b.to(tl.int64) * S + ps[:, None].to(tl.int64)) * C + cs[None, :]
+            ok = p_mask[:, None] & c_mask[None, :]
+        else:
+            out_off = (b.to(tl.int64) * C + cs[:, None].to(tl.int64)) * S + ps[None, :]
+            ok = c_mask[:, None] & p_mask[None, :]
+    elif OUT_NHWC:  # [BLOCK_C, BLOCK_P] -> [BLOCK_P, BLOCK_C]
+        y = tl.trans(y)
+        out_off = (b.to(tl.int64) * S + ps[:, None].to(tl.int64)) * C + cs[None, :]
+        ok = p_mask[:, None] & c_mask[None, :]
+    else:  # [BLOCK_P, BLOCK_C] -> [BLOCK_C, BLOCK_P]
+        y = tl.trans(y)
+        out_off = (b.to(tl.int64) * C + cs[:, None].to(tl.int64)) * S + ps[None, :]
+        ok = c_mask[:, None] & p_mask[None, :]
     tl.store(out_ptr + out_off, y.to(out_ptr.dtype.element_ty), mask=ok)
 
 
-def _pick_chunks(spatial: int, max_chunks: int = 32) -> int:
-    g = 1
-    while g < max_chunks and spatial >= g * 8192:
-        g *= 2
-    return g
+_IN_REG_MAX = 4096  # rows this short stay resident in registers for the whole program
+_IN_ROW_MAX = 1 << 15  # above this row length one program per plane starves the SMs
+_IN_SPLIT_BLOCK = 1 << 14  # elements per split slice
 
 
 def _instance_norm_prelu_triton(
@@ -182,39 +234,52 @@ def _instance_norm_prelu_triton(
     b, c, h, w = x.shape
     s = h * w
     is_nhwc = x.is_contiguous(memory_format=torch.channels_last) and not x.is_contiguous()
+    if not is_nhwc:
+        x = x.contiguous()
     out_nhwc = is_nhwc if out_channels_last is None else out_channels_last
     fmt = torch.channels_last if out_nhwc else torch.contiguous_format
     out = torch.empty(b, c, h, w, device=x.device, dtype=x.dtype, memory_format=fmt)
+    bc = b * c
     w_contig = weight.contiguous()
 
-    if is_nhwc and c <= 256:
-        g = _pick_chunks(s, max_chunks=64)
+    # A single channel's row is a strided gather in NHWC, and an NHWC store is a scatter from a row: tiles pay
+    # off for NHWC output and for long NHWC planes, while a short NCHW plane stays cheapest in one program and
+    # long NCHW planes in the split below.
+    if c <= 256 and (out_nhwc != is_nhwc or (s > _IN_ROW_MAX and (out_nhwc or is_nhwc))):
         block_c = triton.next_power_of_2(c)
-        cnt = torch.empty(b, g, device=x.device, dtype=torch.float32)
-        mean = torch.empty(b, g, c, device=x.device, dtype=torch.float32)
-        m2 = torch.empty(b, g, c, device=x.device, dtype=torch.float32)
         block_p_stats = 64 if block_c <= 64 else 32
-        _in_stats_nhwc_kernel[(g, b)](
-            x, cnt, mean, m2, c, s, g, BLOCK_P=block_p_stats, BLOCK_C=block_c, num_warps=4,
+        g = triton.next_power_of_2(min(triton.cdiv(s, block_p_stats), 64))  # partials merged by every tile
+        psum = torch.empty(b, g, c, device=x.device, dtype=torch.float32)
+        psq = torch.empty(b, g, c, device=x.device, dtype=torch.float32)
+        _in_tile_stats_kernel[(g, b)](
+            x, psum, psq, c, s,
+            BLOCK_P=block_p_stats, BLOCK_C=block_c, IN_NHWC=is_nhwc, G=g, num_warps=4,
         )
         block_p_out = 32 if not out_nhwc else (64 if block_c <= 64 else 32)
-        _in_prelu_nhwc_kernel[(triton.cdiv(s, block_p_out), b)](
-            x, w_contig, cnt, mean, m2, out, c, s, eps,
-            G=g, BLOCK_P=block_p_out, BLOCK_C=block_c, OUT_NHWC=out_nhwc, num_warps=4,
+        _in_tile_apply_kernel[(triton.cdiv(s, block_p_out), b)](
+            x, w_contig, psum, psq, out, c, s, eps,
+            G=g, BLOCK_P=block_p_out, BLOCK_C=block_c, IN_NHWC=is_nhwc, OUT_NHWC=out_nhwc, num_warps=4,
         )
         return out
 
-    x_nchw = x.contiguous()
-    g = _pick_chunks(s, max_chunks=32)
-    bc = b * c
-    cnt = torch.empty(bc, g, device=x.device, dtype=torch.float32)
-    mean = torch.empty(bc, g, device=x.device, dtype=torch.float32)
-    m2 = torch.empty(bc, g, device=x.device, dtype=torch.float32)
-    _in_stats_nchw_kernel[(g, bc)](x_nchw, cnt, mean, m2, s, g, BLOCK=1024, num_warps=4)
-    block = 1024
-    _in_prelu_nchw_kernel[(triton.cdiv(s, block), bc)](
-        x_nchw, w_contig, cnt, mean, m2, out, c, s, eps,
-        G=g, BLOCK=block, OUT_NHWC=out_nhwc, num_warps=4,
+    if s <= _IN_ROW_MAX:
+        single = s <= _IN_REG_MAX
+        block = triton.next_power_of_2(s) if single else _IN_ROW_MAX // 4
+        _in_prelu_row_kernel[(bc,)](
+            x, w_contig, out, c, s, eps,
+            BLOCK=block, SINGLE=single, IN_NHWC=is_nhwc, OUT_NHWC=out_nhwc,
+            num_warps=min(16, max(1, block // 512)),
+        )
+        return out
+
+    nsp = triton.next_power_of_2(triton.cdiv(s, _IN_SPLIT_BLOCK))
+    part = torch.empty(bc * nsp * 2, device=x.device, dtype=torch.float32)
+    _in_row_stats_kernel[(bc * nsp,)](
+        x, part, c, s, BLOCK=_IN_SPLIT_BLOCK, NSP=nsp, IN_NHWC=is_nhwc, num_warps=8,
+    )
+    _in_row_apply_kernel[(bc * nsp,)](
+        x, w_contig, part, out, c, s, eps,
+        BLOCK=_IN_SPLIT_BLOCK, NSP=nsp, IN_NHWC=is_nhwc, OUT_NHWC=out_nhwc, num_warps=8,
     )
     return out
 
@@ -319,6 +384,13 @@ def _rgb_in_apply_kernel(
         ux = col // UNFOLD
         u_off = ((b.to(tl.int64) * (UNFOLD * UNFOLD) + ch) * uh + uy) * uw + ux
         tl.store(unfold_ptr + u_off, y_out, mask=mask)
+
+
+def _pick_chunks(spatial: int, max_chunks: int = 32) -> int:
+    g = 1
+    while g < max_chunks and spatial >= g * 8192:
+        g *= 2
+    return g
 
 
 def _rgb_mean_instance_norm_triton(

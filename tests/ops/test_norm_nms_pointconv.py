@@ -13,7 +13,8 @@ pytestmark = pytest.mark.cuda
 DEV = "cuda"
 
 
-@pytest.mark.parametrize("shape", [(1, 16, 448, 600), (1, 80, 896, 1200), (2, 37, 31, 53), (1, 128, 56, 75)])
+@pytest.mark.parametrize("shape", [(1, 16, 448, 600), (1, 80, 896, 1200), (2, 37, 31, 53), (1, 128, 56, 75),
+                                   (1, 128, 112, 150), (1, 64, 56, 75)])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("in_nhwc,out_cl", [(False, False), (True, True), (True, False), (False, True)])
 def test_instance_norm_prelu(shape, dtype, in_nhwc, out_cl):
