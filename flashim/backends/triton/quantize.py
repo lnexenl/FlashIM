@@ -558,28 +558,30 @@ def rotate_quantize_int8_rows(
 
 @triton.jit
 def _quantize_int8_rows_heads_kernel(
-    value_ptr, out_ptr, scale_ptr, total_tokens, N,
-    H: tl.constexpr, D: tl.constexpr, C: tl.constexpr, BLOCK_C: tl.constexpr, ROWS: tl.constexpr,
+    value_ptr, out_ptr, scale_ptr, N,
+    H: tl.constexpr, D: tl.constexpr, H_PAD: tl.constexpr, D_PAD: tl.constexpr, C: tl.constexpr,
 ):
     """``quantize_int8_rows(x.transpose(1, 2).reshape(B * N, H * D))`` directly from contiguous ``[B, H, N, D]``
-    attention output without materializing the transposed BF16 copy (bit-identical)."""
-    tok = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
-    col = tl.arange(0, BLOCK_C)
-    tok_ok = tok < total_tokens
-    col_ok = col < C
-    mask = tok_ok[:, None] & col_ok[None, :]
-    b = (tok // N).to(tl.int64)
-    n = (tok % N).to(tl.int64)
-    h = col // D
-    d = col % D
-    src_off = ((b[:, None] * H + h[None, :]) * N + n[:, None]) * D + d[None, :]
-    val = tl.load(value_ptr + src_off, mask=mask, other=0.0).to(tl.float32)
-    scale = tl.max(tl.abs(val), 1) * (1.0 / 127.0)
+    attention output without materializing the transposed BF16 copy (bit-identical).
+
+    One program per token: the token's whole ``[H, D]`` head slice is one tile (``H`` runs of ``D`` contiguous
+    elements, the unused lanes of a non-power-of-two ``H`` / ``D`` masked off), so the source offsets are an outer sum
+    instead of a per-element ``col // D`` / ``col % D``."""
+    tok = tl.program_id(0).to(tl.int64)
+    b = tok // N
+    n = tok % N
+    h = tl.arange(0, H_PAD)
+    d = tl.arange(0, D_PAD)
+    mask = (h < H)[:, None] & (d < D)[None, :]
+    val = tl.load(
+        value_ptr + ((b * H + h[:, None]) * N + n) * D + d[None, :], mask=mask, other=0.0
+    ).to(tl.float32)
+    scale = tl.max(tl.abs(val)) * (1.0 / 127.0)
     scale = tl.where(scale > 1.1920928955078125e-07, scale, 1.1920928955078125e-07)
-    scaled = libdevice.rint(tl.math.div_rn(val, scale[:, None]))
-    dst_off = tok[:, None].to(tl.int64) * C + col[None, :]
-    tl.store(out_ptr + dst_off, tl.maximum(tl.minimum(scaled, 127.0), -127.0).to(tl.int8), mask=mask)
-    tl.store(scale_ptr + tok, scale, mask=tok_ok)
+    scaled = libdevice.rint(tl.math.div_rn(val, scale))
+    tl.store(out_ptr + tok * C + (h[:, None] * D + d[None, :]),
+             tl.maximum(tl.minimum(scaled, 127.0), -127.0).to(tl.int8), mask=mask)
+    tl.store(scale_ptr + tok, scale)
 
 
 def quantize_int8_rows_heads(value: Tensor) -> tuple[Tensor, Tensor]:
@@ -591,12 +593,10 @@ def quantize_int8_rows_heads(value: Tensor) -> tuple[Tensor, Tensor]:
         return quantize_int8_rows(transposed.reshape(total_tokens, channels))
     out = torch.empty((total_tokens, channels), device=value.device, dtype=torch.int8)
     scale = torch.empty((total_tokens, 1), device=value.device, dtype=torch.float32)
-    block_c = triton.next_power_of_2(channels)
-    per_program = max(1, 4096 // block_c)
-    _quantize_int8_rows_heads_kernel[(triton.cdiv(total_tokens, per_program),)](
-        value, out, scale, total_tokens, tokens,
-        H=heads, D=dim, C=channels, BLOCK_C=block_c, ROWS=per_program,
-        num_warps=4 if block_c <= 2048 else 8,
+    _quantize_int8_rows_heads_kernel[(total_tokens,)](
+        value, out, scale, tokens,
+        H=heads, D=dim, H_PAD=triton.next_power_of_2(heads), D_PAD=triton.next_power_of_2(dim), C=channels,
+        num_warps=4 if channels <= 2048 else 8,
     )
     return out, scale
 
