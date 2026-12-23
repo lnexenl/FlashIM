@@ -1137,6 +1137,15 @@ ops.bidirectional_cross_attention.register(
 # -- ELU+1 linear attention ------------------------------------------------------------------------------
 
 
+_LOG2E = tl.constexpr(1.4426950408889634)
+
+
+@triton.jit
+def _elu_p1(x):
+    """``elu(x) + 1``: ``x + 1`` for ``x > 0`` else a single ``ex2`` of the clamped argument."""
+    return tl.where(x > 0.0, x + 1.0, tl.exp2(tl.minimum(x, 0.0) * _LOG2E))
+
+
 @triton.jit
 def _linear_attn_small_kernel(
     q_ptr, k_ptr, v_ptr, out_ptr,
@@ -1163,25 +1172,24 @@ def _linear_attn_small_kernel(
     v_ptrs = v_ptr + n * vs_n + h * vs_h + s_idx[:, None].to(tl.int64) * vs_s + v_idx[None, :]
     k = tl.load(k_ptrs, mask=s_ok[:, None] & d_ok[None, :], other=0.0).to(tl.float32)
     v = tl.load(v_ptrs, mask=s_ok[:, None] & v_ok[None, :], other=0.0).to(tl.float32)
-    # elu(x) + 1 = x + 1 for x > 0 else exp(x); zero out padded positions after the feature map.
-    kf = tl.where(s_ok[:, None] & d_ok[None, :], tl.where(k > 0.0, k + 1.0, tl.exp(k)), 0.0)
-    k_sum = tl.sum(kf, axis=0)
-    inv_s = 1.0 / S
-    v_scaled = v * inv_s
+    # elu(x) + 1 = x + 1 for x > 0 else exp(x), overwriting the loaded tile; padded positions become 0.
+    k = tl.where(s_ok[:, None] & d_ok[None, :], _elu_p1(k), 0.0)
+    k_sum = tl.sum(k, axis=0)
     if BF16_DOT:
-        kv = tl.dot(tl.trans(kf.to(tl.bfloat16)), v_scaled.to(tl.bfloat16))
+        kv = tl.dot(tl.trans(k.to(tl.bfloat16)), v.to(tl.bfloat16))
     else:
-        kv = tl.dot(tl.trans(kf), v_scaled, input_precision="ieee")
+        kv = tl.dot(tl.trans(k), v, input_precision="ieee")
 
     q_ptrs = q_ptr + n * qs_n + h * qs_h + l_idx[:, None].to(tl.int64) * qs_l + d_idx[None, :]
     q = tl.load(q_ptrs, mask=l_ok[:, None] & d_ok[None, :], other=0.0).to(tl.float32)
-    qf = tl.where(l_ok[:, None] & d_ok[None, :], tl.where(q > 0.0, q + 1.0, tl.exp(q)), 0.0)
-    denom = tl.sum(qf * k_sum[None, :], axis=1) + eps
+    q = tl.where(l_ok[:, None] & d_ok[None, :], _elu_p1(q), 0.0)
+    denom = tl.sum(q * k_sum[None, :], axis=1) + eps
     if BF16_DOT:
-        acc = tl.dot(qf.to(tl.bfloat16), kv.to(tl.bfloat16))
+        acc = tl.dot(q.to(tl.bfloat16), kv.to(tl.bfloat16))
     else:
-        acc = tl.dot(qf, kv, input_precision="ieee")
-    out = acc * (S / denom)[:, None]
+        acc = tl.dot(q, kv, input_precision="ieee")
+    # ``kv`` holds the unscaled ``K^T V``, so the reference's ``/ S`` and ``* S`` cancel.
+    out = acc / denom[:, None]
     out_ptrs = out_ptr + ((n * L + l_idx[:, None].to(tl.int64)) * H + h) * V + v_idx[None, :]
     tl.store(out_ptrs, out.to(out_ptr.dtype.element_ty), mask=l_ok[:, None] & v_ok[None, :])
 
@@ -1204,7 +1212,6 @@ def _linear_attn_kv_split_kernel(
     v_idx = tl.arange(0, BLOCK_V)
     d_ok = d_idx < D
     v_ok = v_idx < V
-    inv_s = 1.0 / S
 
     k_sum = tl.zeros((BLOCK_D,), dtype=tl.float32)
     kv = tl.zeros((BLOCK_D, BLOCK_V), dtype=tl.float32)
@@ -1217,13 +1224,12 @@ def _linear_attn_kv_split_kernel(
         s_ok = s_idx < S
         k = tl.load(k_base + s_idx[:, None].to(tl.int64) * ks_s + d_idx[None, :], mask=s_ok[:, None] & d_ok[None, :], other=0.0).to(tl.float32)
         v = tl.load(v_base + s_idx[:, None].to(tl.int64) * vs_s + v_idx[None, :], mask=s_ok[:, None] & v_ok[None, :], other=0.0).to(tl.float32)
-        kf = tl.where(s_ok[:, None] & d_ok[None, :], tl.where(k > 0.0, k + 1.0, tl.exp(k)), 0.0)
-        k_sum += tl.sum(kf, axis=0)
-        v_scaled = v * inv_s
+        k = tl.where(s_ok[:, None] & d_ok[None, :], _elu_p1(k), 0.0)
+        k_sum += tl.sum(k, axis=0)
         if BF16_DOT:
-            kv += tl.dot(tl.trans(kf.to(tl.bfloat16)), v_scaled.to(tl.bfloat16))
+            kv = tl.dot(tl.trans(k.to(tl.bfloat16)), v.to(tl.bfloat16), kv)
         else:
-            kv += tl.dot(tl.trans(kf), v_scaled, input_precision="ieee")
+            kv += tl.dot(tl.trans(k), v, input_precision="ieee")
 
     slot = nh.to(tl.int64) * NUM_SPLITS + split
     tl.store(partial_ksum_ptr + slot * BLOCK_D + d_idx, k_sum, mask=d_ok)
@@ -1256,12 +1262,12 @@ def _linear_attn_reduce_kernel(
 def _linear_attn_q_kernel(
     q_ptr, kv_ptr, ksum_ptr, out_ptr,
     qs_n, qs_l, qs_h,
-    H, L, S, eps,
+    H, L, eps,
     D: tl.constexpr, V: tl.constexpr,
     BLOCK_L: tl.constexpr, BLOCK_D: tl.constexpr, BLOCK_V: tl.constexpr,
     BF16_DOT: tl.constexpr,
 ):
-    """``((elu(q) + 1) @ kv) * (S / ((elu(q) + 1) . k_sum + eps))`` in one fused pass over ``q``."""
+    """``(elu(q) + 1) @ kv / ((elu(q) + 1) . k_sum + eps)`` in one fused pass over ``q`` (``kv`` unscaled)."""
     nh = tl.program_id(0)
     pid_l = tl.program_id(1)
     n = (nh // H).to(tl.int64)
@@ -1281,13 +1287,13 @@ def _linear_attn_q_kernel(
     )
     q_ptrs = q_ptr + n * qs_n + h * qs_h + l_idx[:, None].to(tl.int64) * qs_l + d_idx[None, :]
     q = tl.load(q_ptrs, mask=l_ok[:, None] & d_ok[None, :], other=0.0).to(tl.float32)
-    qf = tl.where(l_ok[:, None] & d_ok[None, :], tl.where(q > 0.0, q + 1.0, tl.exp(q)), 0.0)
-    denom = tl.sum(qf * k_sum[None, :], axis=1) + eps
+    q = tl.where(l_ok[:, None] & d_ok[None, :], _elu_p1(q), 0.0)
+    denom = tl.sum(q * k_sum[None, :], axis=1) + eps
     if BF16_DOT:
-        acc = tl.dot(qf.to(tl.bfloat16), kv.to(tl.bfloat16))
+        acc = tl.dot(q.to(tl.bfloat16), kv.to(tl.bfloat16))
     else:
-        acc = tl.dot(qf, kv, input_precision="ieee")
-    out = acc * (S / denom)[:, None]
+        acc = tl.dot(q, kv, input_precision="ieee")
+    out = acc / denom[:, None]
     out_ptrs = out_ptr + ((n * L + l_idx[:, None].to(tl.int64)) * H + h) * V + v_idx[None, :]
     tl.store(out_ptrs, out.to(out_ptr.dtype.element_ty), mask=l_ok[:, None] & v_ok[None, :])
 
@@ -1360,7 +1366,7 @@ def elu_linear_attention(
     _linear_attn_q_kernel[(n * heads, triton.cdiv(seq_l, block_l))](
         q, kv, k_sum, out,
         q.stride(0), q.stride(1), q.stride(2),
-        heads, seq_l, seq_s, float(eps),
+        heads, seq_l, float(eps),
         D=d, V=v_dim, BLOCK_L=block_l, BLOCK_D=block_d, BLOCK_V=block_v,
         BF16_DOT=bf16_dot, num_warps=4,
     )
