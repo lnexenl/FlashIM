@@ -132,11 +132,14 @@ def rope_qk(q: Tensor, k: Tensor, sin: Tensor, cos: Tensor) -> tuple[Tensor, Ten
 
 
 @triton.jit
-def _bilinear_corner(value_ptr, first_token, m, xi, yi, w, h, weight, valid, d, M: tl.constexpr, D: tl.constexpr):
-    ok = valid & (xi >= 0) & (xi < w) & (yi >= 0) & (yi < h)
-    token = first_token + yi.to(tl.int64) * w + xi
-    ptrs = value_ptr + ((token * M + m) * D)[:, None] + d[None, :]
-    return tl.load(ptrs, mask=ok[:, None], other=0.0).to(tl.float32) * weight[:, None]
+def _tap_corner(value_ptr, token_base, m, xi, yi, kw_i, kh_i, weight, ok, d, M: tl.constexpr, D: tl.constexpr):
+    """One bilinear corner of a whole ``[BLOCK_Q, BLOCK_K]`` tap tile: gathers the ``[BLOCK_Q, BLOCK_K, D]``
+    samples, scales them by the corner weight and reduces over the tap axis."""
+    inside = ok & (xi >= 0) & (xi < kw_i[None, :]) & (yi >= 0) & (yi < kh_i[None, :])
+    token = token_base + yi * kw_i[None, :] + xi
+    ptrs = value_ptr + ((token * M + m) * D)[:, :, None] + d[None, None, :]
+    sampled = tl.load(ptrs, mask=inside[:, :, None], other=0.0).to(tl.float32)
+    return tl.sum(sampled * weight[:, :, None], axis=1)
 
 
 @triton.jit
@@ -159,7 +162,11 @@ def _deformable_attention_kernel(
     D: tl.constexpr,
     SOFTMAX: tl.constexpr,
     BLOCK_Q: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    KTOT: tl.constexpr,
 ):
+    """``BLOCK_K`` taps of every query in a ``BLOCK_Q`` tile at once: the offsets of the whole tap tile are loaded
+    and turned into bilinear corner addresses up front, so each of the four corners is one wide gather."""
     pid_q = tl.program_id(0)
     pid_nm = tl.program_id(1)
     batch = pid_nm // M
@@ -167,45 +174,53 @@ def _deformable_attention_kernel(
     q = pid_q * BLOCK_Q + tl.arange(0, BLOCK_Q)
     qmask = q < queries
     d = tl.arange(0, D)
-    row = batch.to(tl.int64) * queries + q
-    offsets_row = offsets_ptr + batch.to(tl.int64) * offsets_stride_b + q.to(tl.int64) * offsets_stride_q + m * (L * P * 2)
-    weights_row = weights_ptr + batch.to(tl.int64) * weights_stride_b + q.to(tl.int64) * weights_stride_q + m * (L * P)
+    row = batch * queries + q
+    batch_token = batch * tokens
+    offsets_row = offsets_ptr + batch * offsets_stride_b + q * offsets_stride_q + m * (L * P * 2)
+    weights_row = (
+        weights_ptr + batch * weights_stride_b + q * weights_stride_q + m * (L * P)
+    )[:, None]
     if SOFTMAX:  # softmax over the head's L * P logits (FP32): max pre-pass, normalized once at the end
         row_max = tl.full((BLOCK_Q,), -float("inf"), tl.float32)
-        for k in tl.static_range(L * P):
-            row_max = tl.maximum(row_max, tl.load(weights_row + k, mask=qmask, other=0.0).to(tl.float32))
+        for pre in tl.static_range(KTOT // BLOCK_K):
+            kpre = pre * BLOCK_K + tl.arange(0, BLOCK_K)
+            pre_tile = tl.load(
+                weights_row + kpre[None, :], mask=qmask[:, None] & (kpre < L * P)[None, :], other=-float("inf")
+            ).to(tl.float32)
+            row_max = tl.maximum(row_max, tl.max(pre_tile, axis=1))
         denominator = tl.zeros((BLOCK_Q,), dtype=tl.float32)
     ref_x = tl.load(reference_ptr + row * 2, mask=qmask, other=0.0)
     ref_y = tl.load(reference_ptr + row * 2 + 1, mask=qmask, other=0.0)
     acc = tl.zeros((BLOCK_Q, D), dtype=tl.float32)
-    for level in tl.static_range(L):
-        h = tl.load(shapes_ptr + level * 3)
-        w = tl.load(shapes_ptr + level * 3 + 1)
-        start = tl.load(shapes_ptr + level * 3 + 2)
-        hf = h.to(tl.float32)
-        wf = w.to(tl.float32)
-        first_token = batch.to(tl.int64) * tokens + start
-        for point in tl.static_range(P):
-            k = level * P + point
-            off_x = tl.load(offsets_row + k * 2, mask=qmask, other=0.0).to(tl.float32)
-            off_y = tl.load(offsets_row + k * 2 + 1, mask=qmask, other=0.0).to(tl.float32)
-            attn = tl.load(weights_row + k, mask=qmask, other=0.0).to(tl.float32)
-            if SOFTMAX:
-                attn = tl.exp(attn - row_max)
-                denominator += attn
-            # grid_sample(align_corners=False) of a (ref + offset / size) * 2 - 1 grid.
-            px = ref_x * wf + off_x - 0.5
-            py = ref_y * hf + off_y - 0.5
-            x0f = tl.floor(px)
-            y0f = tl.floor(py)
-            lx = px - x0f
-            ly = py - y0f
-            x0 = x0f.to(tl.int32)
-            y0 = y0f.to(tl.int32)
-            acc += _bilinear_corner(value_ptr, first_token, m, x0, y0, w, h, attn * (1 - lx) * (1 - ly), qmask, d, M, D)
-            acc += _bilinear_corner(value_ptr, first_token, m, x0 + 1, y0, w, h, attn * lx * (1 - ly), qmask, d, M, D)
-            acc += _bilinear_corner(value_ptr, first_token, m, x0, y0 + 1, w, h, attn * (1 - lx) * ly, qmask, d, M, D)
-            acc += _bilinear_corner(value_ptr, first_token, m, x0 + 1, y0 + 1, w, h, attn * lx * ly, qmask, d, M, D)
+    for chunk in tl.range(0, KTOT // BLOCK_K):
+        k = chunk * BLOCK_K + tl.arange(0, BLOCK_K)  # tap index over the flattened (level, point) window
+        kvalid = k < L * P
+        ok = qmask[:, None] & kvalid[None, :]
+        level = k // P
+        kh_i = tl.load(shapes_ptr + level * 3, mask=kvalid, other=1)
+        kw_i = tl.load(shapes_ptr + level * 3 + 1, mask=kvalid, other=1)
+        kstart = tl.load(shapes_ptr + level * 3 + 2, mask=kvalid, other=0)
+        offsets_tile = offsets_row[:, None] + k[None, :] * 2
+        off_x = tl.load(offsets_tile, mask=ok, other=0.0).to(tl.float32)
+        off_y = tl.load(offsets_tile + 1, mask=ok, other=0.0).to(tl.float32)
+        attn = tl.load(weights_row + k[None, :], mask=ok, other=0.0).to(tl.float32)
+        if SOFTMAX:
+            attn = tl.exp(attn - row_max[:, None])
+            denominator += tl.sum(tl.where(ok, attn, 0.0), axis=1)
+        # grid_sample(align_corners=False) of a (ref + offset / size) * 2 - 1 grid.
+        px = ref_x[:, None] * kw_i[None, :].to(tl.float32) + off_x - 0.5
+        py = ref_y[:, None] * kh_i[None, :].to(tl.float32) + off_y - 0.5
+        x0f = tl.floor(px)
+        y0f = tl.floor(py)
+        lx = px - x0f
+        ly = py - y0f
+        x0 = x0f.to(tl.int32)
+        y0 = y0f.to(tl.int32)
+        token_base = batch_token + kstart[None, :]
+        acc += _tap_corner(value_ptr, token_base, m, x0, y0, kw_i, kh_i, attn * (1 - lx) * (1 - ly), ok, d, M, D)
+        acc += _tap_corner(value_ptr, token_base, m, x0 + 1, y0, kw_i, kh_i, attn * lx * (1 - ly), ok, d, M, D)
+        acc += _tap_corner(value_ptr, token_base, m, x0, y0 + 1, kw_i, kh_i, attn * (1 - lx) * ly, ok, d, M, D)
+        acc += _tap_corner(value_ptr, token_base, m, x0 + 1, y0 + 1, kw_i, kh_i, attn * lx * ly, ok, d, M, D)
     if SOFTMAX:
         acc = acc / tl.where(qmask, denominator, 1.0)[:, None]
     out_ptrs = out_ptr + ((row * M + m) * D)[:, None] + d[None, :]
@@ -228,7 +243,8 @@ def _query_strides(tensor: Tensor, inner: int) -> tuple[int, int]:
     return tensor.stride(0), tensor.stride(1)
 
 
-DEFORMABLE_TILE = {"block_q": 32, "num_warps": 4}
+# 64 queries x D columns per program; the tap axis is walked in blocks of 4 with 5 pipelined stages.
+DEFORMABLE_TILE = {"block_q": 64, "block_k": 4, "num_warps": 8, "num_stages": 5}
 
 
 def deformable_attention(
@@ -249,7 +265,8 @@ def deformable_attention(
     weights_strides = _query_strides(weights, m * levels * points)
     reference = reference.float().contiguous()
     out = torch.empty(n, queries, m * d, dtype=value.dtype, device=value.device)
-    block_q = DEFORMABLE_TILE["block_q"]
+    block_q, block_k = DEFORMABLE_TILE["block_q"], DEFORMABLE_TILE["block_k"]
+    ktot = triton.cdiv(levels * points, block_k) * block_k
     grid = (triton.cdiv(queries, block_q), n * m)
     _deformable_attention_kernel[grid](
         value,
@@ -268,7 +285,10 @@ def deformable_attention(
         D=d,
         SOFTMAX=softmax,
         BLOCK_Q=block_q,
+        BLOCK_K=block_k,
+        KTOT=ktot,
         num_warps=DEFORMABLE_TILE["num_warps"],
+        num_stages=DEFORMABLE_TILE["num_stages"],
     )
     return out
 
@@ -808,6 +828,14 @@ ops.qk_norm_swap_heads.register(
 )(qk_norm_swap_heads)
 
 
+def _last_index(t: Tensor) -> int:
+    """Largest element offset a strided view touches (plus one): the kernel addresses with 32-bit integers."""
+    total = 1
+    for size, stride in zip(t.shape, t.stride()):
+        total += (size - 1) * stride
+    return total
+
+
 def _deformable_eligible(value, offsets, weights, reference, spatial_shapes, softmax=False) -> bool:
     if torch.is_grad_enabled() and any(t.requires_grad for t in (value, offsets, weights, reference)):
         return False  # forward-only kernel
@@ -816,6 +844,10 @@ def _deformable_eligible(value, offsets, weights, reference, spatial_shapes, sof
     return (
         value.dtype in _FLOATS
         and value.shape[-1] in (8, 16, 32, 64, 128)
+        and _last_index(value) < 2**31  # 32-bit addressing in the kernel
+        and _last_index(offsets) < 2**31
+        and _last_index(weights) < 2**31
+        and _last_index(reference) < 2**31
         and offsets.shape[3] == len(spatial_shapes)
         and value.shape[1] == sum(h * w for h, w in spatial_shapes)
         and offsets[0, 0].is_contiguous()
