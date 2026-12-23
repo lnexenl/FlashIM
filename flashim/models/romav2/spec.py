@@ -81,10 +81,11 @@ def _fused_mx_blocks(model: RoMaV2, ctx: BuildContext) -> int:
 
 
 def _fused_rope(model: RoMaV2, ctx: BuildContext) -> int:
-    """DINOv3 and MV-ViT RoPE through ``ops.rope_qk`` dispatch (one fused kernel for q and k) instead of the pinned
-    reference math. On quantized blocks (BF16 tables) the Triton kernel is bit-identical to reference; on unquantized
-    DINOv3 (FP32 tables) FMA contraction may move elements by one BF16 ulp. Measured on sm_120 (DINOv3 + MV-ViT fp8,
-    mega1500): ~7 ms saved in eager."""
+    """Unpin DINOv3's 18 blocks from reference RoPE (36 ``rope_qk`` calls per ``match``; MV-ViT already dispatches)
+    so all 42 calls go through ``ops.rope_qk`` (one fused kernel for q and k). Not exact: FMA contraction moves a small
+    fraction of elements by at most one BF16 ulp (synthetic check per tensor, 614400 elements: 25 with FP32 tables,
+    24% with the tables already BF16). It stays ``exact=False`` for that reason. Measured on ``sm_90`` (H800, bf16,
+    mega1500): 218.1 -> 212.5 ms, ~5 ms saved (~2.5%); on ``sm_120`` (fp8, mega1500) ~7 ms."""
     pinned = [module for module in model.modules() if getattr(module, "rope_impl", None) == "reference"]
     for module in pinned:
         module.rope_impl = None

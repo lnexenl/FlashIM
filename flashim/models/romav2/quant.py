@@ -2,7 +2,7 @@
 
 Public presets (what ``flashim.load("romav2", preset)`` is documented to take):
 
-- ``bf16``    : no quantization.
+- ``bf16``    : no quantization; fused RoPE kernel (moves at most one BF16 ulp).
 - ``int8``    : static INT8 (per-channel weights, per-tensor percentile-calibrated activations, INT32
   accumulation) for every DINOv3 and matcher-ViT linear, the DPT head's four 1x1 input projections and the
   pointwise conv of the stride-4 / stride-2 refiner blocks, plus FlashIM refiner kernels: fused BF16 stride-1
@@ -115,7 +115,7 @@ class Preset:
 
 
 PRESETS: dict[str, Preset] = {
-    "bf16": Preset("bf16", None, description="BF16 reference"),
+    "bf16": Preset("bf16", None, fused_rope=True, description="BF16 reference"),
     "int8": Preset(
         "int8",
         QuantConfig(

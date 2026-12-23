@@ -13,7 +13,7 @@ matches, conf, prec_a, prec_b = model.sample(dense, 5000)    # normalized matche
 
 | preset | what it does |
 |---|---|
-| `bf16` | the reference, bit-identical to the RoMaV2 implementation |
+| `bf16` | the reference: bit-identical to the RoMaV2 implementation, except the fused RoPE kernel (at most one BF16-ulp deviation) |
 | `int8` | RoMaV2's `int8_*` recipe: symmetric per-output-channel weights, static per-tensor activation scales (99.99th-percentile observer, 64 calibration pairs), INT32 accumulation with a fused dequantize + bias epilogue. Covers the transformer linears, the DPT head's four 1x1 input projections and the refiner blocks at strides 4 and 2 |
 | `fp8` (default) | MXFP8. Covers every DINOv3 and matcher-ViT linear (static calibrated activation scales, fused LayerNorm→quantize and GELU→quantize producers) and the refiner blocks at strides 4 and 2 (one Triton kernel for depthwise 5x5 + bias + ReLU + dynamic quantization, then a block-scaled MXFP8 pointwise GEMM) |
 

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Changed
+
+- RoMaV2 `bf16` runs RoPE on the fused `rope_qk` kernel like `int8` / `fp8` instead of 36 unfused reference
+  `rope_qk` calls per `match` (DINOv3's 18 blocks); H800 `sm_90` bf16 `mega1500`: 218.1 -> 212.5 ms, ~5 ms / 2.5%
+  saved. A small fraction of RoPE outputs moves by one BF16 ulp, so `bf16` is no longer bit-identical to RoMaV2.
+
 ## 0.1.1 (2026-11-26)
 
 ### Added
