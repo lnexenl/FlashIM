@@ -85,7 +85,7 @@ from flashim.ops.gemm import (
 from flashim.ops.image import gray_instance_norm, jpeg_fancy_upsample
 from flashim.ops.lightglue import lightglue_qkv_rope, lightglue_swapped_linear
 from flashim.ops.matching import hamming_distances, hamming_ratio_mutual_match, ratio_mutual_match
-from flashim.ops.nms import box_nms_2d, simple_nms, strict_nms_mask
+from flashim.ops.nms import box_nms_2d, simple_nms, simple_nms_detect, strict_nms_mask
 from flashim.ops.norm import (
     cat_layernorm,
     instance_norm_prelu,
@@ -242,6 +242,7 @@ __all__ = [
     "sdpa",
     "set_strict",
     "simple_nms",
+    "simple_nms_detect",
     "sinkhorn_mutual",
     "strict_nms_mask",
     "tiny_roma_corr_pos_embed",

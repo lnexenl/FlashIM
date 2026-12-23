@@ -50,6 +50,37 @@ def _simple_nms_reference(scores: Tensor, radius: int) -> Tensor:
 simple_nms = Op("simple_nms", _simple_nms_reference)
 
 
+def _simple_nms_detect_reference(scores: Tensor, radius: int, threshold: float, border: int = 0) -> tuple:
+    """``simple_nms`` plus selection: ``-1`` on the ``border``-wide image band, then the maxima ``> threshold``.
+
+    Returns ``(scores, idx [B, H*W] int32, counts [B] int32)``: ``scores`` has the input's shape (``[B, H, W]`` or
+    ``[B, 1, H, W]``) and dtype, and ``idx[b, :counts[b]]`` holds the packed ``y * W + x`` of plane ``b``'s hits.
+    ``idx`` is a fixed-capacity buffer, so the slots past each count are padding; the order of the hits is
+    unspecified (the CUDA impl emits them block-major, this one row-major).
+    """
+    nms = _simple_nms_reference(scores, radius)
+    b, h, w = nms.shape[0], nms.shape[-2], nms.shape[-1]
+    plane = h * w
+    flat = nms.reshape(b, plane)
+    top, left = min(border, h), min(border, w)
+    if border > 0:
+        flat[:, : top * w] = -1.0
+        flat[:, plane - top * w :] = -1.0
+        band = flat.reshape(b, h, w)
+        band[:, :, :left] = -1.0
+        band[:, :, w - left :] = -1.0
+    hit = flat > threshold
+    counts = hit.sum(1)
+    idx = torch.zeros((b, plane), dtype=torch.int32, device=nms.device)
+    for bi in range(b):
+        sel = hit[bi].nonzero().flatten().to(torch.int32)
+        idx[bi, : sel.numel()] = sel
+    return nms.reshape(scores.shape), idx, counts.to(torch.int32)
+
+
+simple_nms_detect = Op("simple_nms_detect", _simple_nms_detect_reference)
+
+
 def _box_nms_2d_reference(
     scores_hw: Tensor, threshold: float, size: int = 4, iou_threshold: float = 0.1
 ) -> tuple[Tensor, Tensor]:
