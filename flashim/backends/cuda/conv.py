@@ -117,6 +117,13 @@ DWPW_TILE = {
 }
 _MEASURED_CAPABILITIES = ((8, 9), (9, 0), (12, 0))
 _DWPW_CHANNELS = (32, 64, 128)
+
+#: ``(COLS, TH, NG)`` of the fused INT8 block per capability and channel count: in-situ tile sweep (CUDA-graph
+#: replay, L2 warm) on RoMaV2's padded refiner 128-channel shapes, all tiles bit-identical to the reference, (4, 4, 4)
+#: best on both (2x128x400x400 141.9 -> 105 us, 2x128x640x640 651 -> 529 us, i.e. 1.35x / 1.23x over ``triton_fused``;
+#: TH 32 and 64 lose to the occupancy they cost). 512-channel blocks have no entry: their 1024-thread blocks need
+#: 64 registers and spill ~1 KB (2x512x320x320: 3.5 ms against 0.41 ms for the producer + GEMM pair).
+DWPWQ_TILE: dict[tuple[int, int], dict[int, tuple[int, int, int]]] = {(9, 0): {128: (4, 4, 4)}}
 _GRID_LIMIT = 65535
 
 
@@ -127,6 +134,8 @@ def _depthwise_library() -> ctypes.CDLL | None:
         library.launch_dw5x5_relu_int8.restype = ctypes.c_int
         library.launch_dwpw.argtypes = [ctypes.c_void_p] * 6 + [ctypes.c_int] * 7 + [ctypes.c_void_p]
         library.launch_dwpw.restype = ctypes.c_int
+        library.launch_dypw.argtypes = [ctypes.c_void_p] * 8 + [ctypes.c_int] * 7 + [ctypes.c_void_p]
+        library.launch_dypw.restype = ctypes.c_int
         library._flashim_ready = True
     return library
 
@@ -250,6 +259,94 @@ def _depthwise5x5_relu_pointwise_impl(
     value: Tensor, dw_weight: Tensor, dw_bias: Tensor, pw_weight: Tensor, pw_bias: Tensor
 ) -> Tensor:
     return _depthwise5x5_relu_pointwise(value, dw_weight, dw_bias, pw_weight, pw_bias).permute(0, 3, 1, 2)
+
+
+# -- fused depthwise + quantize + pointwise (``csrc/depthwise.cu``, registered for sm_90 only) ---------------------
+
+# sm_90 and the 128-channel blocks of ``DWPWQ_TILE`` only (see ``depthwise.cu``); the predicates stay in Python so
+# ``torch.compile`` can trace them.
+_HOPPER = DeviceSpec("cuda", min_capability=(9, 0), max_capability=(9, 0))
+
+
+def launch_dypw(
+    value: Tensor, dw_weight: Tensor, dw_bias: Tensor, pw_weight: Tensor, pw_wscale: Tensor, pw_bias: Tensor,
+    scale: Tensor, tile: tuple[int, int, int],
+) -> Tensor:
+    """The fused INT8 depthwise-quantize-pointwise block with an explicit ``(COLS, TH, NG)`` tile: BF16
+    ``[B, H, W, C]``; ``pw_weight`` ``[C_out, C_in]`` with per-output-channel ``pw_wscale`` and the static ``scale``."""
+    batch, channels, height, width = value.shape
+    out = torch.empty((batch, height, width, channels), device=value.device, dtype=torch.bfloat16)
+    code = _depthwise_library().launch_dypw(
+        value.data_ptr(), dw_weight.data_ptr(), dw_bias.data_ptr(), pw_weight.data_ptr(), pw_wscale.data_ptr(),
+        pw_bias.data_ptr(), scale.data_ptr(), out.data_ptr(), batch, height, width, channels, *tile,
+        torch.cuda.current_stream(value.device).cuda_stream,
+    )
+    if code != 0:
+        raise RuntimeError(
+            f"depthwise5x5_relu_pointwise_int8 launch failed (code {code}) for {tuple(value.shape)} tile {tile}"
+        )
+    return out
+
+
+@torch.library.custom_op("flashim::dwpw_int8_cuda", mutates_args=())
+def _dwpw_int8(
+    value: Tensor, dw_weight: Tensor, dw_bias: Tensor, pw_weight: Tensor, pw_wscale: Tensor, pw_bias: Tensor,
+    scale: Tensor,
+) -> Tensor:
+    if value.data_ptr() % 4:
+        value = value.clone(memory_format=torch.channels_last)
+    if dw_weight.data_ptr() % 4 or pw_weight.data_ptr() % 4:
+        dw_weight, pw_weight = dw_weight.clone(), pw_weight.clone()
+    tile = DWPWQ_TILE[torch.cuda.get_device_capability(value.device)][value.shape[1]]
+    return launch_dypw(value, dw_weight, dw_bias, pw_weight, pw_wscale, pw_bias, scale, tile).permute(0, 3, 1, 2)
+
+
+@_dwpw_int8.register_fake
+def _(value: Tensor, dw_weight: Tensor, dw_bias: Tensor, pw_weight: Tensor, pw_wscale: Tensor, pw_bias: Tensor,
+      scale: Tensor) -> Tensor:
+    batch, channels, height, width = value.shape  # the kernel writes [B, H, W, C]; the wrapper returns it channels-first
+    return value.new_empty((batch, height, width, channels), dtype=torch.bfloat16).permute(0, 3, 1, 2)
+
+
+def _dypw_blocked(value: Tensor, dw_weight: Tensor, dw_bias: Tensor, pw_weight: Tensor, pw_bias: Tensor,
+                  scale: Tensor) -> tuple[int, int, int] | None:
+    """The tile for these operands, or ``None`` (dtype, shapes, layout, the grid.y limit, an available build)."""
+    capability = platform_for(value.device).capability
+    tile = DWPWQ_TILE.get(capability, {}).get(value.shape[1] if value.ndim == 4 else 0)
+    channels = value.shape[1] if value.ndim == 4 else 0
+    if tile is None or value.dtype != torch.bfloat16 or not value.is_contiguous(memory_format=torch.channels_last):
+        return None
+    if not (
+        dw_weight.dtype == torch.bfloat16 and dw_weight.is_contiguous() and tuple(dw_weight.shape) == (25, channels)
+        and dw_bias.dtype == torch.float32 and dw_bias.is_contiguous() and tuple(dw_bias.shape) == (channels,)
+        and pw_weight.is_contiguous() and tuple(pw_weight.shape) == (channels, channels)
+        and pw_bias.dtype == torch.bfloat16 and pw_bias.is_contiguous() and tuple(pw_bias.shape) == (channels,)
+        and scale.dtype == torch.float32 and scale.numel() == 1
+        and _depthwise_available()  # nvcc build (once, cached); a failed build falls through to the next impl
+    ):
+        return None
+    batch, _, height, _ = value.shape
+    return tile if batch * -(-height // tile[1]) <= _GRID_LIMIT else None
+
+
+def _dwpw_int8_eligible(value, dw_weight, dw_bias, pw_weight, pw_wscale, pw_bias, scale) -> bool:
+    return (
+        pw_weight.dtype == torch.int8
+        and pw_wscale.dtype == torch.float32 and pw_wscale.is_contiguous()
+        and tuple(pw_wscale.shape) == (value.shape[1],)
+        and _dypw_blocked(value, dw_weight, dw_bias, pw_weight, pw_bias, scale) is not None
+    )
+
+
+# The fused block keeps the quantized hidden tile in shared memory (the producer and the pointwise GEMM in one launch,
+# ``-arch`` plain sm_90: plain INT8 ``mma.sync``, ldmatrix) and is bit-identical to the composite reference:
+# INT8 accumulation is exact, and the epilogue reproduces the Triton epilogue's single ``fma(acc, a_scale * w_scale,
+# bias)`` rounding, avoiding the double rounding of a separate ``acc * scale + bias``.
+@ops.depthwise5x5_relu_pointwise_int8.register(
+    "cuda", device=_HOPPER, requires=[Feature.NVCC, Feature.MMA_SYNC], priority=1, when=_dwpw_int8_eligible,
+)
+def _dwpw_int8_impl(value, dw_weight, dw_bias, pw_weight, pw_wscale, pw_bias, scale) -> Tensor:
+    return _dwpw_int8(value, dw_weight, dw_bias, pw_weight, pw_wscale, pw_bias, scale)
 
 
 # On sm_120 the CUDA depthwise producer + Triton INT8 GEMM beats triton_fused on RoMaV2's 128-ch stride-2 blocks

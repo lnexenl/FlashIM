@@ -400,6 +400,270 @@ int launch_dwpw_t(const void* x, const void* dw_w, const void* dw_b, const void*
   }
 }
 
+// -- INT8 depthwise + quantize + pointwise ----------------------------------------------------------------
+
+// The hidden tile in shared memory holds int8 bytes, one C-byte row per pixel without padding: a warp's
+// ``ldmatrix.x4`` contract is 16 rows of 32 B and its two half warps take the two k halves. The row part of the
+// generic bank argument holds for C in {128, 512}: C = 0 (mod 32) makes both halves' addresses distinct and
+// C = 0 (mod 128) leaves nothing for the halves to share.
+template <int C>
+__device__ __forceinline__ void ldmatrix_a4(unsigned (&a)[4], const int8_t* aptr, int row, int k) {
+  static_assert(C % 32 == 0, "A row stride");
+  const int lane = threadIdx.x % 32;
+  const unsigned addr = static_cast<unsigned>(
+      __cvta_generic_to_shared(aptr + (row + lane % 16) * C + k * 32 + (lane / 16) * 16));
+  // tiles are [rows 0-7 k 0-15] [rows 8-15 k 0-15] [rows 0-7 k 16-31] [rows 8-15 k 16-31]: a fragment register is
+  // four contiguous k (4 int8) of one pixel row, and its lane gets row ``lane / 4`` of the tile, bytes ``4 * (lane % 4)``
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];"
+               : "=r"(a[0]), "=r"(a[1]), "=r"(a[2]), "=r"(a[3]) : "r"(addr));
+}
+
+// D = hidden @ pw_w^T accumulates in INT32 (exact in any order), so the kernel is bit-identical to the reference
+// composite whatever the sum order.
+__device__ __forceinline__ void mma_s8(unsigned (&d)[4], const unsigned (&a)[4], unsigned b0, unsigned b1) {
+  asm volatile(
+      "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32.satfinite {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, "
+      "{%0, %1, %2, %3};"
+      : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+// Same depthwise as dwpw_body (bit-identical: FP32 FMA chain from zero in ky-major, kx-minor order, then + bias, then
+// ReLU), then the static INT8 quantize (BF16 rounding, then ``rint(a * (1 / scale))`` clamped to +-127 as one
+// saturating convert, as the Triton ``depthwise5x5_relu_int8`` the reference composite runs).
+// STORE: predicate-free (the CTA's input footprint lies inside the image; the producer masks nothing either).
+template <int C, int COLS, int TH, int NG, bool STORE>
+__device__ __forceinline__ void dypw_body(
+    const unsigned* __restrict__ xb, __nv_bfloat16* __restrict__ out, const float (&wt)[25][2], float b0, float b1,
+    float inv, const unsigned (&bw)[WarpSplit<C, C / 2 * NG / 32, NG * COLS / 16>::NTW][C / 32][2],
+    const float (&pr)[WarpSplit<C, C / 2 * NG / 32, NG * COLS / 16>::NTW][2],
+    const float (&pb)[WarpSplit<C, C / 2 * NG / 32, NG * COLS / 16>::NTW][2], int8_t* dsmem, int H, int W, int xc,
+    int y0) {
+  constexpr int CW = C / 2;  // words per pixel
+  constexpr int PX = NG * COLS;
+  constexpr int COLSP = COLS + 4;
+  constexpr int NW = CW * NG / 32;
+  constexpr int MT = PX / 16;
+  constexpr int CROWS = C / 32;  // scale blocks per pixel = GEMM k tiles
+  using S = WarpSplit<C, NW, MT>;
+  static_assert(CROWS * 32 == C, "scale blocks");
+  const int tid = threadIdx.x;
+  const int cp = tid % CW, g = tid / CW, c = 2 * cp;
+  const int x0 = xc + g * COLS;
+  const int warp = tid / 32, lane = tid % 32, wn = warp % S::WN, wm = warp / S::WN;
+  const int gq = lane / 4, tq = lane % 4;
+
+  int8_t* hid = dsmem;
+
+  bool col_ok[COLSP];
+#pragma unroll
+  for (int j = 0; j < COLSP; ++j) col_ok[j] = STORE || (x0 - 2 + j >= 0 && x0 - 2 + j < W);
+  const unsigned* row = xb + (ptrdiff_t)(y0 - 2) * (W * CW) + (ptrdiff_t)(x0 - 2) * CW + cp;
+
+  float acc[5][COLS][2];
+#pragma unroll
+  for (int s = 0; s < 5; ++s)
+#pragma unroll
+    for (int j = 0; j < COLS; ++j) acc[s][j][0] = acc[s][j][1] = 0.0f;
+
+#pragma unroll
+  for (int step = 0; step < TH + 4; ++step) {
+    const int iy = y0 - 2 + step;
+    const bool row_ok = STORE || (iy >= 0 && iy < H);
+    float2 v[COLSP];
+#pragma unroll
+    for (int j = 0; j < COLSP; ++j) {
+      unsigned raw = 0u;
+      if (STORE || (row_ok && col_ok[j])) raw = __ldg(row + j * CW);
+      v[j] = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw));
+    }
+    row += W * CW;
+#pragma unroll
+    for (int s = 0; s < 5; ++s) {
+      const int ky = 4 - s;
+#pragma unroll
+      for (int j = 0; j < COLS; ++j) {
+#pragma unroll
+        for (int kx = 0; kx < 5; ++kx) {
+          acc[s][j][0] = fmaf(v[j + kx].x, wt[ky * 5 + kx][0], acc[s][j][0]);
+          acc[s][j][1] = fmaf(v[j + kx].y, wt[ky * 5 + kx][1], acc[s][j][1]);
+        }
+      }
+    }
+    const int oy = iy - 2;
+    if (step >= 4 && (STORE || oy < H)) {  // CTA-uniform
+      int8_t* hrow = hid + (step & 1) * PX * C + g * COLS * C + 2 * cp;
+#pragma unroll
+      for (int j = 0; j < COLS; ++j) {
+        const float a0 = fmaxf(acc[0][j][0] + b0, 0.0f), a1 = fmaxf(acc[0][j][1] + b1, 0.0f);
+        int8_t* q = (STORE || xc + g * COLS + j < W) ? hrow + j * C : nullptr;
+        const float f0 = __bfloat162float(__float2bfloat16_rn(a0));
+        const float f1 = __bfloat162float(__float2bfloat16_rn(a1));
+        int q0, q1;
+        asm("cvt.rni.sat.s8.f32 %0, %1;" : "=r"(q0) : "f"(f0 * inv));
+        asm("cvt.rni.sat.s8.f32 %0, %1;" : "=r"(q1) : "f"(f1 * inv));
+        if (q) *reinterpret_cast<unsigned short*>(q) = (unsigned short)((q0 & 0xff) | ((q1 & 0xff) << 8));
+      }
+      __syncthreads();
+      // this warp's (m, n) tiles of the pointwise GEMM: the two rows of the tile the CTA just produced, over the
+      // whole weight
+      __nv_bfloat16* orow = out + (size_t)oy * W * C + xc * C;
+      // D = hidden @ pw_w^T (INT32: exact whatever the order) then bf16(fma(acc, pr[n], bias)), pr = round(a_scale *
+      // pw_wscale[n]): the Triton epilogue's ``acc * scale + bias`` rounded once, without a separately rounded
+      // product and sum (double rounding)
+      unsigned d[S::MTW][S::NTW][4];
+#pragma unroll
+      for (int mi = 0; mi < S::MTW; ++mi)
+#pragma unroll
+        for (int ni = 0; ni < S::NTW; ++ni) d[mi][ni][0] = d[mi][ni][1] = d[mi][ni][2] = d[mi][ni][3] = 0u;
+#pragma unroll
+      for (int k = 0; k < CROWS; ++k)
+#pragma unroll
+        for (int mi = 0; mi < S::MTW; ++mi) {
+          unsigned a[4];
+          ldmatrix_a4<C>(a, hid, (step & 1) * PX + (wm * S::MTW + mi) * 16, k);
+#pragma unroll
+          for (int ni = 0; ni < S::NTW; ++ni) mma_s8(d[mi][ni], a, bw[ni][k][0], bw[ni][k][1]);
+        }
+#pragma unroll
+      for (int mi = 0; mi < S::MTW; ++mi) {
+        const int m0 = (wm * S::MTW + mi) * 16 + gq;
+#pragma unroll
+        for (int ni = 0; ni < S::NTW; ++ni) {
+          const int n = (wn * S::NTW + ni) * 8 + 2 * tq;
+          unsigned o[2];
+#pragma unroll
+          for (int h = 0; h < 2; ++h) {  // h: the fragment's row pair, u: its column pair (the channel)
+            float e[2];
+#pragma unroll
+            for (int u = 0; u < 2; ++u) e[u] = fmaf((float)(int)d[mi][ni][2 * h + u], pr[ni][u], pb[ni][u]);
+            o[h] = pack_bf16(e[0], e[1]);
+          }
+          __nv_bfloat16* p = orow + (size_t)m0 * C + n;
+          if (xc + m0 < W) *reinterpret_cast<unsigned*>(p) = o[0];
+          if (xc + m0 + 8 < W) *reinterpret_cast<unsigned*>(p + 8 * C) = o[1];
+        }
+      }
+      __syncthreads();
+    }
+#pragma unroll
+    for (int s = 0; s < 4; ++s)
+#pragma unroll
+      for (int j = 0; j < COLS; ++j) {
+        acc[s][j][0] = acc[s + 1][j][0];
+        acc[s][j][1] = acc[s + 1][j][1];
+      }
+#pragma unroll
+    for (int j = 0; j < COLS; ++j) acc[4][j][0] = acc[4][j][1] = 0.0f;
+  }
+}
+
+// __launch_bounds__: 128 registers (8 warps per SM) unless the tile's block is 512 threads or more, where 128 is not
+// an option (C = 512 and its 256-channel half per thread cannot take fewer threads: the pointwise A tile is 16 rows)
+template <int C, int COLS, int TH, int NG>
+__global__ void __launch_bounds__(C / 2 * NG, (512 / (C / 2 * NG) < 1 ? 1 : 512 / (C / 2 * NG)))
+    dypw_kernel(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ dw_w,
+                const float* __restrict__ dw_b, const uint8_t* __restrict__ pw_w,
+                const float* __restrict__ pw_wscale, const __nv_bfloat16* __restrict__ pw_b,
+                const float* __restrict__ in_scale, __nv_bfloat16* __restrict__ out, int H, int W) {
+  constexpr int CW = C / 2;
+  constexpr int PX = NG * COLS;
+  constexpr int NW = CW * NG / 32;
+  constexpr int MT = PX / 16;
+  using S = WarpSplit<C, NW, MT>;
+  static_assert(CW * NG % 32 == 0 && PX % 16 == 0 && S::WN > 0, "tile");
+  extern __shared__ __align__(16) int8_t dsmem[];
+  const int tid = threadIdx.x;
+  const int cp = tid % CW;
+  const int c = 2 * cp;
+  const int xc = blockIdx.x * PX;
+  const int ytiles = (H + TH - 1) / TH;
+  const int b = blockIdx.y / ytiles;
+  const int y0 = (blockIdx.y % ytiles) * TH;
+
+  float wt[25][2];
+#pragma unroll
+  for (int t = 0; t < 25; ++t) {
+    const float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(dw_w + t * C + c));
+    wt[t][0] = f.x;
+    wt[t][1] = f.y;
+  }
+  const float b0 = dw_b[c], b1 = dw_b[c + 1];
+  // 1 / in_scale as the Triton / TileLang kernels compute it (`div.full.f32`: `x * (1 / s)` then differs from `x / s`
+  // at exact .5 ties, e.g. 3.375 / 0.03 -> 112 against 113)
+  const float a_scale = in_scale[0];  // the INT8 dequant scale
+  float inv = 0.0f;
+  asm("div.full.f32 %0, %1, %2;" : "=f"(inv) : "f"(1.0f), "f"(a_scale));
+
+  // the warp's B fragments (pw_w[n][k], row-major [C_out, C_in] = "col" B of m16n8k32), bias, dequant
+  const int warp = tid / 32, lane = tid % 32;
+  const int wn = warp % S::WN;
+  const int gq = lane / 4, tq = lane % 4;
+  unsigned bw[S::NTW][C / 32][2];
+  float pr[S::NTW][2];
+  float pb[S::NTW][2];
+#pragma unroll
+  for (int ni = 0; ni < S::NTW; ++ni) {
+    // B's own column of the tile is ``lane / 4`` (its four k are ``4 * (lane % 4)``: the m16n8k32 B fragment); the
+    // accumulator's column pair is ``2 * tq`` on the epilogue side
+    const int nb = (wn * S::NTW + ni) * 8 + gq;
+    const int n = (wn * S::NTW + ni) * 8 + 2 * tq;
+    const unsigned* wrow = reinterpret_cast<const unsigned*>(pw_w + (size_t)nb * C);
+#pragma unroll
+    for (int k = 0; k < C / 32; ++k) {
+      bw[ni][k][0] = __ldg(wrow + k * 8 + tq);
+      bw[ni][k][1] = __ldg(wrow + k * 8 + 4 + tq);
+    }
+    pb[ni][0] = __bfloat162float(__ldg(pw_b + n));
+    pb[ni][1] = __bfloat162float(__ldg(pw_b + n + 1));
+    // rounded once, as the Triton epilogue's ``a_scale * w_scale``
+    pr[ni][0] = __fmul_rn(a_scale, __ldg(pw_wscale + n)),
+    pr[ni][1] = __fmul_rn(a_scale, __ldg(pw_wscale + n + 1));
+  }
+
+  const size_t image = (size_t)b * H * W * C;
+  const unsigned* xb = reinterpret_cast<const unsigned*>(x + image);
+  __nv_bfloat16* ob = out + image;
+  const bool interior = y0 >= 2 && y0 + TH + 2 <= H && xc >= 2 && xc + PX + 2 <= W;
+  if (interior)
+    dypw_body<C, COLS, TH, NG, true>(xb, ob, wt, b0, b1, inv, bw, pr, pb, dsmem, H, W, xc, y0);
+  else
+    dypw_body<C, COLS, TH, NG, false>(xb, ob, wt, b0, b1, inv, bw, pr, pb, dsmem, H, W, xc, y0);
+}
+
+template <int C, int COLS, int TH, int NG>
+constexpr bool valid_dypw_tile() {
+  if constexpr (C / 2 * NG > 1024) {
+    return false;
+  } else {
+    constexpr int CW = C / 2, NW = CW * NG / 32, MT = (COLS * NG) / 16;
+    return CW * NG % 32 == 0 && MT > 0 && WarpSplit<C, NW, MT>::WN > 0;
+  }
+}
+
+template <int C, int COLS, int TH, int NG>
+int launch_dypw_t(const void* x, const void* dw_w, const void* dw_b, const void* pw_w, const void* pw_wscale,
+                  const void* pw_b, const void* in_scale, void* out, int B, int H, int W, cudaStream_t stream) {
+  if constexpr (valid_dypw_tile<C, COLS, TH, NG>()) {
+    constexpr int PX = NG * COLS;
+    constexpr int smem = 2 * PX * C;
+    const int ytiles = (H + TH - 1) / TH;
+    if ((long long)B * ytiles > 65535) return 98;  // grid.y limit
+    auto kernel = dypw_kernel<C, COLS, TH, NG>;
+    if (smem > 48 * 1024) {
+      const cudaError_t error = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+      if (error != cudaSuccess) return static_cast<int>(error);
+    }
+    kernel<<<dim3((W + PX - 1) / PX, B * ytiles), C / 2 * NG, smem, stream>>>(
+        static_cast<const __nv_bfloat16*>(x), static_cast<const __nv_bfloat16*>(dw_w), static_cast<const float*>(dw_b),
+        static_cast<const uint8_t*>(pw_w), static_cast<const float*>(pw_wscale), static_cast<const __nv_bfloat16*>(pw_b),
+        static_cast<const float*>(in_scale), static_cast<__nv_bfloat16*>(out), H, W);
+    return static_cast<int>(cudaGetLastError());
+  } else {
+    return 99;
+  }
+}
+
 }  // namespace
 
 // C % 64 == 0 (any, see launch_producer); returns a cudaError_t code (99: unsupported tile). The one (COLS, TH) pair
@@ -425,3 +689,24 @@ extern "C" int launch_dwpw(const void* x, const void* dw_w, const void* dw_b, co
 #undef DWPW_TILE
   return 99;
 }
+
+// INT8 depthwise + bias + ReLU + static quantize + INT8 pointwise in one launch, tiles (COLS, TH, NG): C in
+// {128, 512}, ``pw_w`` int8 ``[C_out, C_in]`` row-major, ``pw_wscale`` FP32 per output channel, ``in_scale`` the
+// static scale; out BF16 ``[B, H, W, C]``. Returns a cudaError_t code (98: over the grid.y limit, 99: unsupported
+// C / tile).
+#define DY_TILE(CC, T, G) \
+  if (C == CC && cols == 4 && th == T && ng == G) \
+    return launch_dypw_t<CC, 4, T, G>(x, dw_w, dw_b, pw_w, pw_wscale, pw_b, in_scale, out, B, H, W, s);
+#define DY_C(CC) DY_TILE(CC, 4, 4) DY_TILE(CC, 4, 8) DY_TILE(CC, 8, 4) DY_TILE(CC, 8, 8) \
+                 DY_TILE(CC, 8, 16) DY_TILE(CC, 2, 4) DY_TILE(CC, 2, 8) DY_TILE(CC, 16, 4) \
+                 DY_TILE(CC, 4, 16) DY_TILE(CC, 16, 8) DY_TILE(CC, 32, 4) DY_TILE(CC, 32, 8) \
+                 DY_TILE(CC, 2, 16) DY_TILE(CC, 64, 4)
+extern "C" int launch_dypw(const void* x, const void* dw_w, const void* dw_b, const void* pw_w, const void* pw_wscale,
+                           const void* pw_b, const void* in_scale, void* out, int B, int H, int W, int C, int cols,
+                           int th, int ng, void* stream) {
+  cudaStream_t s = static_cast<cudaStream_t>(stream);
+  DY_C(128) DY_C(512)
+  return 99;
+}
+#undef DY_C
+#undef DY_TILE
