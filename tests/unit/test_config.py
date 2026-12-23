@@ -284,6 +284,68 @@ def test_build_falls_back_for_the_target_platform_and_reports_it(monkeypatch):
     assert model.preset == "fp8" and model.build_report.fallbacks == {}
 
 
+SM120 =dataclasses.replace(WITH_FP8, arch="sm_120", capability=(12, 0))
+
+
+@pytest.mark.parametrize("name", ["alike", "xfeat", "dedode", "dedode-g", "dad", "ripe", "ripepp", "xoftr",
+                                  "ripepp-lightglue", "loma", "loma-b128", "loma-b", "loma-g", "loma-l", "loma-r"])
+@pytest.mark.parametrize("preset", ["bf16", "int8", "fp8"])
+def test_previously_blocked_models_resolve_to_compile(name, preset):
+    fallbacks = {}
+    config = resolve(name, preset, overrides=["engine.kind=compile"], platform=SM120, fallbacks=fallbacks)
+    assert config.engine.kind == "compile" and all(c.engine.kind == "compile" for c in config.components.values())
+    assert f"{name}.engine" not in fallbacks
+
+
+def test_engine_guard_respects_target_and_strict():
+    spec = dataclasses.replace(
+        _toy_spec(),
+        name="toy_guard",
+        engines={"compile": EngineSpec(), "eager": EngineSpec()},
+        compile_failures={"fp32": "measured failure"},
+    )
+    register_spec("toy_guard", spec)
+    options = ["engine.kind=compile"]
+    for target in (Platform("cpu"), Platform("rocm", arch="gfx942")):
+        assert resolve("toy_guard", "fp32", overrides=options, platform=target).engine.kind == "compile"
+    fallbacks = {}
+    config = resolve("toy_guard", "fp32", overrides=options, platform=SM120, fallbacks=fallbacks)
+    assert config.engine.kind == "eager"
+    assert "measured failure" in fallbacks["toy_guard.engine"]
+    with pytest.raises(ValueError, match="toy_guard fp32 engine 'compile'.*measured failure"):
+        resolve("toy_guard", "fp32", overrides=[*options, "optimize.strict=true"], platform=SM120)
+
+
+def test_engine_fallback_reaches_both_build_entry_points(monkeypatch, caplog):
+    spec = dataclasses.replace(_toy_spec(), engines={"compile": EngineSpec(), "eager": EngineSpec()},
+                               compile_failures={"fp32": "measured failure"})
+    register_spec("toy", spec)
+    monkeypatch.setattr(sys.modules["flashim.build"], "platform_for", lambda device: SM120)
+    config = resolve("toy", "fp32", overrides={"engine.kind": "compile", "optimize.passes": []})
+    for model in (load("toy", config=config), flashim.build_config(config)):
+        assert model.engine == model.run_config.engine.kind == "eager"
+        assert model.build_report.config_digest == model.run_config.digest()
+        assert model.build_report.fallbacks == {"toy.engine": "compile -> eager (toy fp32: measured failure)"}
+    assert len([r for r in caplog.records if "measured failure" in r.getMessage()]) == 1
+    with pytest.raises(ValueError, match="toy fp32 engine 'compile'.*measured failure"):
+        load("toy", strict=True, config=config)
+
+
+def test_native_fp8_torch_requirement_in_build_report(monkeypatch):
+    spec = dataclasses.replace(
+        _toy_spec(), name="toy-mx", presets={"fp8": {}, "bf16": {}}, default_preset="fp8"
+    )
+    register_spec(spec.name, spec)
+    platform = dataclasses.replace(WITH_FP8, capability=(12, 0), arch="sm_120")
+    monkeypatch.setattr(sys.modules["flashim.build"], "platform_for", lambda device: platform)
+    monkeypatch.setattr(torch, "__version__", "2.9.1+cpu")
+    model = load(spec.name, device="cpu")
+    assert model.preset == "bf16"
+    assert model.build_report.fallbacks == {
+        spec.name: "fp8 -> bf16 (block-scaled MXFP8 GEMM requires torch >= 2.10 (installed 2.9.1+cpu))"
+    }
+
+
 class _ToyMatcher(ImageMatcher, _Toy):
     match_defaults: Mapping[str, int] = {"max_matches": 7}
 

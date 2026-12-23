@@ -25,6 +25,9 @@ check through the reverse warp; the balancing is RoMaV2's):
 matches = m.match(img_a, img_b, max_matches=5000)                          # Matches
 ```
 
+Both `match_keypoints()` and `match()` attach the pair's covisibility score (0-D FP32 tensor in `[0, 1]`) as
+`matches.covisibility`, even when `arch.min_covisibility` rejects all matches.
+
 `match_features(SparseFeatures, ...)` is **not** supported: the matcher reads the dense search maps, so the
 images themselves are needed. Use `match_keypoints` (images + keypoints) or `match` (dense sampling).
 

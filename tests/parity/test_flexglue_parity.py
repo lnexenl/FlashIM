@@ -105,6 +105,8 @@ def test_fp32_matches_upstream(checkpoint, rdd_keypoints):
     assert shared > 0.9, f"only {shared:.3f} of the upstream matches are reproduced"
     # IoU too: a few FlashIM-only matches above upstream's gates must not slip through unchecked
     assert iou > 0.9, f"IoU vs upstream is only {iou:.3f} (too many FlashIM-only matches)"
+    assert result.covisibility is not None
+    assert torch.allclose(result.covisibility, expected["covisibility_score"][0].float(), atol=1e-3)
 
 
 @torch.inference_mode()
@@ -125,6 +127,8 @@ def test_dense_gates_match_upstream(checkpoint):
     assert abs(len(result) - n_expected) <= max(2, 0.01 * n_expected)
     stricter = ours.match(image_a, image_b, threshold=0.5, generator=torch.Generator(device="cuda").manual_seed(0))
     assert len(stricter) < len(result) and bool((stricter.confidence >= 0.5).all())
+    assert result.covisibility is not None
+    assert torch.allclose(result.covisibility, expected["covisibility_score"][0].float(), atol=1e-3)
 
 
 @torch.inference_mode()

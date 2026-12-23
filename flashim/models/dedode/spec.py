@@ -370,6 +370,7 @@ def _spec(
         compile_regions=("detector", "descriptor"),
         # BF16 extract at 1200 px, interleaved in one process (sm_120): dedode 128 -> 102 ms, dedode-g 184 -> 160 ms.
         channels_last=True,
+        cuda_graph=True,
         # ConvRefiner hidden blocks with 32 / 64 / 128 channels as one BF16 kernel each (26 blocks). BF16 extract at
         # 1200 px, pass off vs on in one process (sm_120): dedode 101.8 -> 77.8 ms, dedode-g 174.5 -> 151.0 ms.
         fused_bf16_blocks=_DECODERS,
