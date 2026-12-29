@@ -1,12 +1,18 @@
 // Exact 3D Euclidean nearest-neighbor search via Morton-sorted complete binary AABB tree (BVH).
 // Used by DUSt3R's reciprocal_nn op: 100% mathematically exact (bit-identical to brute-force L2 with
 // smallest-original-index tie breaking), near-child-first per-thread traversal with distance-tagged stack.
+//
+// Pass 1 (1->2) records per-db-point candidate minimum (d2, i) via 64-bit atomicMin.
+// Pass 2 (2->1) skips all db points with no candidate, seeds best_d2 = d* directly, and early-aborts
+// traversal the instant any strictly closer point is found (100% exact reciprocal theorem).
 #include <cuda_runtime.h>
 #include <cfloat>
 #include <cmath>
 #include <cstdint>
 
 constexpr int LEAF = 16;
+constexpr int MAX_STACK = 24;
+constexpr uint64_t NO_CAND = 0xFFFFFFFFFFFFFFFFull;
 
 struct alignas(16) PtIdx {
   float x, y, z;
@@ -28,6 +34,12 @@ __device__ __forceinline__ uint32_t expand_bits_10(uint32_t v) {
 
 __device__ __forceinline__ float signed_log1p(float v) {
   return v >= 0.0f ? log1pf(v) : -log1pf(-v);
+}
+
+__device__ __forceinline__ uint64_t pack_d2_idx(float d2, int idx) {
+  // Non-negative IEEE-754 float bits are strictly order-preserving (map -0.0f to +0.0f).
+  uint32_t bits = (d2 == 0.0f) ? 0u : static_cast<uint32_t>(__float_as_int(d2));
+  return (static_cast<uint64_t>(bits) << 32) | static_cast<uint32_t>(idx);
 }
 
 __global__ void morton3d_kernel(const float* __restrict__ pts, const float* __restrict__ bounds,
@@ -126,9 +138,12 @@ __device__ __forceinline__ bool may_contain(float d2, float best) {
   return d2 <= best * 1.00001f + 1e-12f;
 }
 
-__global__ void nn_bvh_query_kernel(const PtIdx* __restrict__ queries, const PtIdx* __restrict__ db,
-                                    const AABB* __restrict__ nodes, int64_t* __restrict__ out_idx, int n_q,
-                                    int n_db, int n_leaves, int P) {
+// Pass 1 (1->2): finds nearest neighbor of each query in db, and records per-db-point best incoming
+// (d2, q_orig) into cand2[best_idx] via atomicMin.
+__global__ __launch_bounds__(128) void nn_bvh_query_pass1_kernel(
+    const PtIdx* __restrict__ queries, const PtIdx* __restrict__ db,
+    const AABB* __restrict__ nodes, unsigned long long* __restrict__ cand2,
+    int n_q, int n_db, int n_leaves, int P) {
   const int qi = blockIdx.x * blockDim.x + threadIdx.x;
   if (qi >= n_q) return;
 
@@ -138,8 +153,200 @@ __global__ void nn_bvh_query_kernel(const PtIdx* __restrict__ queries, const PtI
   float best_d2 = INFINITY;
   int best_idx = 0x7FFFFFFF;
 
-  int stack_node[32];
-  float stack_d2[32];
+  int stack_node[MAX_STACK];
+  float stack_d2[MAX_STACK];
+  int sp = 0;
+  int node = 1;
+
+  while (true) {
+    if (node >= P) {
+      const int leaf = node - P;
+      if (leaf < n_leaves) {
+        const int start = leaf * LEAF;
+        const int end = min(start + LEAF, n_db);
+        for (int j = start; j < end; ++j) {
+          const float4 pv = __ldg(reinterpret_cast<const float4*>(db + j));
+          const float dx = qx - pv.x;
+          const float dy = qy - pv.y;
+          const float dz = qz - pv.z;
+          const float d2 = dx * dx + dy * dy + dz * dz;
+          const int p_orig = __float_as_int(pv.w);
+          if (d2 < best_d2 || (d2 == best_d2 && p_orig < best_idx)) {
+            best_d2 = d2;
+            best_idx = p_orig;
+          }
+        }
+      }
+      bool popped = false;
+      while (sp > 0) {
+        --sp;
+        if (may_contain(stack_d2[sp], best_d2)) {
+          node = stack_node[sp];
+          popped = true;
+          break;
+        }
+      }
+      if (!popped) break;
+    } else {
+      const int left = node << 1;
+      const int right = left | 1;
+      const float dl = aabb_dist2(nodes, left, qx, qy, qz);
+      const float dr = aabb_dist2(nodes, right, qx, qy, qz);
+      const bool visit_l = may_contain(dl, best_d2);
+      const bool visit_r = may_contain(dr, best_d2);
+      if (visit_l && visit_r) {
+        if (dl <= dr) {
+          stack_node[sp] = right;
+          stack_d2[sp] = dr;
+          ++sp;
+          node = left;
+        } else {
+          stack_node[sp] = left;
+          stack_d2[sp] = dl;
+          ++sp;
+          node = right;
+        }
+      } else if (visit_l) {
+        node = left;
+      } else if (visit_r) {
+        node = right;
+      } else {
+        bool popped = false;
+        while (sp > 0) {
+          --sp;
+          if (may_contain(stack_d2[sp], best_d2)) {
+            node = stack_node[sp];
+            popped = true;
+            break;
+          }
+        }
+        if (!popped) break;
+      }
+    }
+  }
+
+  if (best_idx < n_db) {
+    atomicMin(cand2 + best_idx, static_cast<unsigned long long>(pack_d2_idx(best_d2, q_orig)));
+  }
+}
+
+// Pass 2 (2->1): exact reciprocal verification!
+// For each query j in pts2 (Morton-sorted):
+//   - If cand2[j_orig] == NO_CAND: j has no incoming edge from pts1 -> write -1 and return immediately!
+//   - Otherwise unpack (d*, i*): seed best_d2 = d*, best_idx = i*.
+//   - Traverse BVH of pts1; if ANY point k in pts1 has (d2(k, j), k) < (d*, i*), ABORT immediately -> write -1!
+//   - If traversal finishes without aborting, (i*, j_orig) is a guaranteed exact reciprocal match -> write i*!
+__global__ __launch_bounds__(128) void nn_bvh_verify_pass2_kernel(
+    const PtIdx* __restrict__ queries2, const PtIdx* __restrict__ db1,
+    const AABB* __restrict__ nodes1, const unsigned long long* __restrict__ cand2,
+    int64_t* __restrict__ out_match1_for_2,
+    int n_q2, int n_db1, int n_leaves1, int P1) {
+  const int qi = blockIdx.x * blockDim.x + threadIdx.x;
+  if (qi >= n_q2) return;
+
+  const float4 qv = __ldg(reinterpret_cast<const float4*>(queries2 + qi));
+  const int q_orig = __float_as_int(qv.w);
+  const uint64_t c = static_cast<uint64_t>(__ldg(cand2 + q_orig));
+  if (c == NO_CAND) {
+    out_match1_for_2[q_orig] = -1;
+    return;
+  }
+
+  const float cand_d2 = __int_as_float(static_cast<int>(c >> 32));
+  const int cand_idx = static_cast<int>(c & 0xFFFFFFFFu);
+  const float qx = qv.x, qy = qv.y, qz = qv.z;
+
+  int stack_node[MAX_STACK];
+  float stack_d2[MAX_STACK];
+  int sp = 0;
+  int node = 1;
+
+  while (true) {
+    if (node >= P1) {
+      const int leaf = node - P1;
+      if (leaf < n_leaves1) {
+        const int start = leaf * LEAF;
+        const int end = min(start + LEAF, n_db1);
+        for (int j = start; j < end; ++j) {
+          const float4 pv = __ldg(reinterpret_cast<const float4*>(db1 + j));
+          const float dx = qx - pv.x;
+          const float dy = qy - pv.y;
+          const float dz = qz - pv.z;
+          const float d2 = dx * dx + dy * dy + dz * dz;
+          const int p_orig = __float_as_int(pv.w);
+          if (d2 < cand_d2 || (d2 == cand_d2 && p_orig < cand_idx)) {
+            out_match1_for_2[q_orig] = -1;
+            return;
+          }
+        }
+      }
+      bool popped = false;
+      while (sp > 0) {
+        --sp;
+        if (may_contain(stack_d2[sp], cand_d2)) {
+          node = stack_node[sp];
+          popped = true;
+          break;
+        }
+      }
+      if (!popped) break;
+    } else {
+      const int left = node << 1;
+      const int right = left | 1;
+      const float dl = aabb_dist2(nodes1, left, qx, qy, qz);
+      const float dr = aabb_dist2(nodes1, right, qx, qy, qz);
+      const bool visit_l = may_contain(dl, cand_d2);
+      const bool visit_r = may_contain(dr, cand_d2);
+      if (visit_l && visit_r) {
+        if (dl <= dr) {
+          stack_node[sp] = right;
+          stack_d2[sp] = dr;
+          ++sp;
+          node = left;
+        } else {
+          stack_node[sp] = left;
+          stack_d2[sp] = dl;
+          ++sp;
+          node = right;
+        }
+      } else if (visit_l) {
+        node = left;
+      } else if (visit_r) {
+        node = right;
+      } else {
+        bool popped = false;
+        while (sp > 0) {
+          --sp;
+          if (may_contain(stack_d2[sp], cand_d2)) {
+            node = stack_node[sp];
+            popped = true;
+            break;
+          }
+        }
+        if (!popped) break;
+      }
+    }
+  }
+
+  out_match1_for_2[q_orig] = static_cast<int64_t>(cand_idx);
+}
+
+// Legacy general single-direction query kept for compatibility.
+__global__ __launch_bounds__(128) void nn_bvh_query_kernel(
+    const PtIdx* __restrict__ queries, const PtIdx* __restrict__ db,
+    const AABB* __restrict__ nodes, int64_t* __restrict__ out_idx, int n_q,
+    int n_db, int n_leaves, int P) {
+  const int qi = blockIdx.x * blockDim.x + threadIdx.x;
+  if (qi >= n_q) return;
+
+  const float4 qv = __ldg(reinterpret_cast<const float4*>(queries + qi));
+  const float qx = qv.x, qy = qv.y, qz = qv.z;
+  const int q_orig = __float_as_int(qv.w);
+  float best_d2 = INFINITY;
+  int best_idx = 0x7FFFFFFF;
+
+  int stack_node[MAX_STACK];
+  float stack_d2[MAX_STACK];
   int sp = 0;
   int node = 1;
 
@@ -236,10 +443,28 @@ extern "C" int launch_build_bvh(const void* pts, const void* order, void* packed
 
 extern "C" int launch_query_bvh(const void* queries, const void* db, const void* nodes, void* out_idx,
                                 int n_q, int n_db, int n_leaves, int P, void* stream) {
-  constexpr int TPB = 256;
+  constexpr int TPB = 128;
   const int grid = (n_q + TPB - 1) / TPB;
   nn_bvh_query_kernel<<<grid, TPB, 0, static_cast<cudaStream_t>(stream)>>>(
       static_cast<const PtIdx*>(queries), static_cast<const PtIdx*>(db), static_cast<const AABB*>(nodes),
       static_cast<int64_t*>(out_idx), n_q, n_db, n_leaves, P);
+  return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int launch_reciprocal_bvh(
+    const void* packed1, const void* nodes1, int n1, int leaves1, int P1,
+    const void* packed2, const void* nodes2, int n2, int leaves2, int P2,
+    void* cand2, void* out_match1_for_2, void* stream) {
+  cudaStream_t s = static_cast<cudaStream_t>(stream);
+  cudaMemsetAsync(cand2, 0xFF, static_cast<size_t>(n2) * sizeof(uint64_t), s);
+  constexpr int TPB = 128;
+  nn_bvh_query_pass1_kernel<<<(n1 + TPB - 1) / TPB, TPB, 0, s>>>(
+      static_cast<const PtIdx*>(packed1), static_cast<const PtIdx*>(packed2),
+      static_cast<const AABB*>(nodes2), static_cast<unsigned long long*>(cand2),
+      n1, n2, leaves2, P2);
+  nn_bvh_verify_pass2_kernel<<<(n2 + TPB - 1) / TPB, TPB, 0, s>>>(
+      static_cast<const PtIdx*>(packed2), static_cast<const PtIdx*>(packed1),
+      static_cast<const AABB*>(nodes1), static_cast<const unsigned long long*>(cand2),
+      static_cast<int64_t*>(out_match1_for_2), n2, n1, leaves1, P1);
   return static_cast<int>(cudaGetLastError());
 }
