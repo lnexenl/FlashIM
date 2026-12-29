@@ -87,7 +87,11 @@ def test_romav2_presets_match_the_legacy_flags():
         "fused_mx_blocks", "batched_directions", "batched_matcher", "fused_rope", "fused_block_epilogues",
         "sage_attention",
     )
-    assert resolve("romav2", "bf16").optimize.passes == ("fused_rope",)
+    assert resolve("romav2", "bf16").optimize.passes == (
+        "fold_refiners", "fold_fine_features", "fold_layer_scale",
+        "fused_bf16_s4", "fused_bf16_s2", "fused_bf16_s1",
+        "fused_refiner_io", "batched_directions", "batched_matcher", "fused_rope",
+    )
     with pytest.raises(ValueError, match="needs a quantized preset"):
         resolve("romav2", "bf16", overrides=["optimize.attention=sage"])
     oracle = resolve("romav2", "bf16", config=ORACLE_OVERLAYS["fp8-s42"])  # the parity tests' configs
