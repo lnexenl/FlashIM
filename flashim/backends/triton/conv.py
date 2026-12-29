@@ -1202,9 +1202,30 @@ def _int8_conv2d_maxpool_triton_sm90(
     )
 
 
+def _int8_conv2d_sm90_eligible(
+    x, weight, a_scale, w_scale, bias, kh, kw, sh, sw, ph, pw, dh, dw, *, relu=False, residual=None,
+    residual_scale=None, out_scale=None,
+) -> bool:
+    if not _int8_conv2d_eligible(
+        x, weight, a_scale, w_scale, bias, kh, kw, sh, sw, ph, pw, dh, dw,
+        relu=relu, residual=residual, residual_scale=residual_scale, out_scale=out_scale,
+    ):
+        return False
+    cin = x.shape[-1]
+    if cin >= 64 and cin % 16 != 0:
+        # _pad_int8_cin pads x and weight on every call; on H800 this amortizes on 3x3+ convs with large
+        # spatial extent (LoFTR 60k rows: 1.13x win) but regresses small shapes (XoFTR 4.7k-18.9k rows: 0.68-0.79x).
+        b, h, w, _ = x.shape
+        ho = (h + 2 * ph - dh * (kh - 1) - 1) // sh + 1
+        wo = (w + 2 * pw - dw * (kw - 1) - 1) // sw + 1
+        if kh * kw == 1 or b * ho * wo < 32768:
+            return False
+    return True
+
+
 ops.int8_conv2d.register(
     "triton_sm90", device=DeviceSpec("cuda", (9, 0), (9, 0)), requires=[Feature.TRITON, Feature.WGMMA],
-    priority=1, when=_int8_conv2d_eligible,
+    priority=1, when=_int8_conv2d_sm90_eligible,
 )(_int8_conv2d_triton_sm90)
 
 ops.int8_conv2d_maxpool.register(

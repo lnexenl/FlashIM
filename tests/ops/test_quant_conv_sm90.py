@@ -25,7 +25,7 @@ pytestmark = [
     [
         (1, 17, 19, 64, 64, 3, 3, 1, 1, 1, 1, 1, 1),
         (2, 15, 23, 128, 128, 3, 3, 1, 1, 1, 1, 1, 1),
-        (1, 29, 31, 196, 196, 3, 3, 1, 1, 1, 1, 1, 1),  # unaligned Cin=196 -> padded to 256
+        (1, 192, 192, 196, 196, 3, 3, 1, 1, 1, 1, 1, 1),  # unaligned Cin=196 with rows >= 32768 -> padded to 256
         (1, 21, 27, 224, 224, 3, 3, 1, 1, 1, 1, 1, 1),
         (1, 13, 17, 256, 256, 3, 3, 1, 1, 1, 1, 1, 1),
         (1, 11, 15, 512, 512, 3, 3, 1, 1, 1, 1, 1, 1),
@@ -58,6 +58,18 @@ def test_int8_conv2d_sm90(b, h, w, cin, cout, kh, kw, sh, sw, ph, pw, dh, dw, ha
     chained = ops.int8_conv2d.get("triton_sm90")(*args, relu=True, out_scale=out_scale)
     expected_q = ops.quantize_int8.get("triton")(F.relu(fast), out_scale).values
     assert chained.dtype == torch.int8 and torch.equal(chained, expected_q)
+
+
+def test_int8_conv2d_sm90_small_unaligned_cin_falls_back_to_triton():
+    """Unaligned Cin>=64 with small output rows (e.g. XoFTR Cin=196) falls back to triton to avoid pad overhead."""
+    x = torch.randint(-127, 127, (1, 118, 160, 196), dtype=torch.int8, device=DEV)
+    weight = torch.randint(-127, 127, (196, 9 * 196), dtype=torch.int8, device=DEV)
+    a_scale = torch.tensor(0.02, device=DEV)
+    w_scale = torch.rand(196, device=DEV) * 0.01 + 1e-3
+    bias = torch.randn(196, device=DEV, dtype=torch.bfloat16)
+    explain = ops.int8_conv2d.explain(x, weight, a_scale, w_scale, bias, 3, 3, 1, 1, 1, 1, 1, 1)
+    assert explain["triton"] == "selected"
+    assert explain["triton_sm90"] != "selected"
 
 
 def test_int8_conv2d_sm90_residual_and_maxpool():
