@@ -16,7 +16,9 @@ from torch import Tensor
 
 from flashim import ops
 from flashim.ops._registry import DeviceSpec
-from flashim.platforms import Feature
+from flashim.platforms import Feature, platform_for
+
+_LOG2E = tl.constexpr(1.4426950408889634)
 
 
 @triton.jit
@@ -74,8 +76,8 @@ def _corr_pos_embed_kernel(
             s = tl.where(col_ok[None, :], s, -float("inf"))
             tile_m = tl.max(s, axis=1)
             new_m = tl.maximum(m_i, tile_m)
-            alpha = tl.exp(m_i - new_m)
-            p = tl.where(col_ok[None, :], tl.exp(s - new_m[:, None]), 0.0)
+            alpha = tl.exp2((m_i - new_m) * _LOG2E)
+            p = tl.where(col_ok[None, :], tl.exp2((s - new_m[:, None]) * _LOG2E), 0.0)
             l_i = l_i * alpha + tl.sum(p, axis=1)
             ky = cols // W1
             kx = cols - ky * W1
@@ -142,8 +144,8 @@ def _corr_pos_embed_kernel(
             s = tl.where(col_ok[None, :], s, -float("inf"))
             tile_m = tl.max(s, axis=1)
             new_m = tl.maximum(m_i, tile_m)
-            alpha = tl.exp(m_i - new_m)
-            p = tl.where(col_ok[None, :], tl.exp(s - new_m[:, None]), 0.0)
+            alpha = tl.exp2((m_i - new_m) * _LOG2E)
+            p = tl.where(col_ok[None, :], tl.exp2((s - new_m[:, None]) * _LOG2E), 0.0)
             l_i = l_i * alpha + tl.sum(p, axis=1)
             gx = -1.0 + (8.0 * lx.to(tl.float32) + 4.0) * inv_w1
             gy = -1.0 + (8.0 * ly.to(tl.float32) + 4.0) * inv_h1
@@ -164,16 +166,24 @@ def tiny_roma_corr_pos_embed(
     exact_softmax: bool = False,
     *,
     block_m: int = 64,
-    block_n: int = 64,
+    block_n: int | None = None,
     num_warps: int = 4,
-    num_stages: int = 2,
+    num_stages: int | None = None,
 ) -> Tensor:
-    """Fused Triton correlation + positional embedding; ``(64, 64, 4w, 2s)`` measured fastest on sm_120
-    (0.30 ms vs 2.37 ms torch reference, 63% tensor-pipe SOL, 1.2% DRAM, zero ``N1 x N0`` intermediate)."""
+    """Fused Triton correlation + positional embedding.
+
+    ``(64, 64, 4w, 2s)`` measured fastest on sm_120 (0.30 ms vs 2.37 ms torch reference);
+    ``(64, 128, 4w, 3s)`` measured 1.21x faster on sm_90 (H800: 0.580 -> 0.481 ms)."""
     b, c, h0, w0 = feat0.shape
     _, _, h1, w1 = feat1.shape
     n0 = h0 * w0
     n1 = h1 * w1
+    if block_n is None or num_stages is None:
+        is_sm90_approx = platform_for(feat0.device).capability == (9, 0) and not exact_softmax
+        if block_n is None:
+            block_n = 128 if is_sm90_approx else 64
+        if num_stages is None:
+            num_stages = 3 if is_sm90_approx else 2
     # Channels-last inputs permute to contiguous [B, H, W, C] with zero copy.
     q = feat0.permute(0, 2, 3, 1).contiguous().reshape(b, n0, c)
     k = feat1.permute(0, 2, 3, 1).contiguous().reshape(b, n1, c)

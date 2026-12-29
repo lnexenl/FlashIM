@@ -456,7 +456,7 @@ def _argmax_dot_triton(
     queries: Tensor,
     db: Tensor,
     *,
-    block_m: int = 64,
+    block_m: int | None = None,
     block_n: int = 128,
     num_warps: int = 4,
     num_stages: int | None = None,
@@ -467,10 +467,15 @@ def _argmax_dot_triton(
     n_count = db.shape[0]
     if q_count == 0:
         return torch.empty(0, dtype=torch.int64, device=queries.device)
-    bm = 32 if q_count <= 32 else (64 if q_count <= 64 and block_m > 64 else block_m)
     is_lowp = queries.dtype in (torch.float16, torch.bfloat16)
-    stages = (4 if is_lowp else 3) if num_stages is None else num_stages
-    ctas = (210 if is_lowp else 140) if target_ctas is None else target_ctas
+    is_sm90 = platform_for(queries.device).capability == (9, 0)
+    # On sm_90 (H800, 132 SMs), (128, 128, 4w, 3s, 528 CTAs) measured 1.16x faster than (64, 128, 4w, 4s, 210)
+    # on Q=3072 (0.253 -> 0.219 ms) and 1.17x faster on Q=512 (0.062 -> 0.053 ms).
+    if block_m is None:
+        block_m = 128 if (is_sm90 and is_lowp) else 64
+    bm = 32 if q_count <= 32 else (64 if q_count <= 64 and block_m > 64 else block_m)
+    stages = ((3 if is_sm90 else 4) if is_lowp else 3) if num_stages is None else num_stages
+    ctas = ((528 if is_sm90 else 210) if is_lowp else 140) if target_ctas is None else target_ctas
     m_blocks = triton.cdiv(q_count, bm)
     # Saturate SMs even on later iterations where active query count drops to tens/hundreds.
     max_splits = max(1, min(128, n_count // (block_n * 2)))
@@ -506,8 +511,10 @@ def _argmax_dot_triton(
 
 def _argmax_dot_dedup(q_idx: Tensor, src: Tensor, dst: Tensor, *, already_unique: bool = False) -> Tensor:
     """Deduplicate active query indices before running the Triton dot-argmax (bit-identical; skips repeated
-    pixels that many forward queries collapse onto, while avoiding radix-sort overhead on tiny or already-unique sets)."""
-    if not already_unique and q_idx.numel() > 64:
+    pixels that many forward queries collapse onto, while avoiding radix-sort + host-sync overhead when the
+    active set is small enough that ``torch.unique`` (~0.11 ms on H800) costs more than running the kernel)."""
+    min_dedup = 1024 if platform_for(src.device).capability == (9, 0) else 64
+    if not already_unique and q_idx.numel() > min_dedup:
         u_idx, inv = torch.unique(q_idx, return_inverse=True)
         return _argmax_dot_triton(src[u_idx], dst)[inv]
     return _argmax_dot_triton(src[q_idx], dst)
