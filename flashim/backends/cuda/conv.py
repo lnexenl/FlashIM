@@ -124,8 +124,14 @@ _DWPW_CHANNELS = (32, 64, 128)
 #: ``C = 192`` (TH=32, PX=8, M=256, BN=96) beats composite by 1.11x (0.278 -> 0.251 ms). ``C = 512`` stays on
 #: the composite reference (producer + int8_linear = 0.421 ms vs 0.529 ms fused).
 DWPWQ_TILE: dict[tuple[int, int], dict[int, tuple[int, int, int]]] = {(9, 0): {128: (4, 16, 4), 192: (4, 32, 2)}}
-_SM90_DWPW_MXFP8_CHANNELS = (128, 192, 512)
-_SM90_DWPW_MXFP8_TH = {128: 16, 192: 32, 512: 32}
+# Hopper ``sm_90`` fused MXFP8 depthwise-pointwise channel table (``csrc/depthwise_sm90.cu``):
+# Measured on H800 vs composite (``depthwise5x5_relu_mxfp8`` CUDA + ``mxfp8_scaled_mm`` ``triton_bf16_sm90``):
+#   C = 128: 0.535 vs 0.686 ms (2x128x640x640, 1.28x), 0.232 vs 0.305 ms (2x128x400x400, 1.32x) -> fused wins.
+#   C = 192: 0.457 vs 0.492 ms (2x192x432x432, 1.08x) -> fused wins.
+#   C = 512: 1.051 vs 0.699 ms (2x512x320x320, 0.67x), 0.466 vs 0.319 ms (2x512x200x200, 0.69x) -> composite wins
+#   (W1 BF16 dequant + cuBLAS GEMM is 1.46-1.50x faster at C = 512), so C = 512 stays on the composite reference.
+_SM90_DWPW_MXFP8_CHANNELS = (128, 192)
+_SM90_DWPW_MXFP8_TH = {128: 16, 192: 32}
 _GRID_LIMIT = 65535
 
 
