@@ -59,3 +59,4 @@ def load(name: str, capability: tuple[int, int] | None = None) -> ctypes.CDLL | 
 
 
 from flashim.backends.cuda import attention_sdpa as _attention_sdpa  # noqa: F401
+from flashim.backends.cuda import deformable_attention as _deformable_attention  # noqa: F401
