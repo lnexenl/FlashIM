@@ -118,12 +118,14 @@ DWPW_TILE = {
 _MEASURED_CAPABILITIES = ((8, 9), (9, 0), (12, 0))
 _DWPW_CHANNELS = (32, 64, 128)
 
-#: ``(COLS, TH, NG)`` of the fused INT8 block per capability and channel count: in-situ tile sweep (CUDA-graph
-#: replay, L2 warm) on RoMaV2's padded refiner 128-channel shapes, all tiles bit-identical to the reference, (4, 4, 4)
-#: best on both (2x128x400x400 141.9 -> 105 us, 2x128x640x640 651 -> 529 us, i.e. 1.35x / 1.23x over ``triton_fused``;
-#: TH 32 and 64 lose to the occupancy they cost). 512-channel blocks have no entry: their 1024-thread blocks need
-#: 64 registers and spill ~1 KB (2x512x320x320: 3.5 ms against 0.41 ms for the producer + GEMM pair).
-DWPWQ_TILE: dict[tuple[int, int], dict[int, tuple[int, int, int]]] = {(9, 0): {128: (4, 4, 4)}}
+#: Hopper ``sm_90`` fused Two-Stage CTA INT8 depthwise-quantize-pointwise channel table (``csrc/depthwise_sm90.cu``):
+#: ``C = 128`` (TH=16, PX=16, M=256, preloaded B in regs) beats ``dypw_kernel`` by 1.57-1.70x on H800
+#: (2x128x640x640: 0.548 -> 0.323 ms, 2x128x400x400: 0.218 -> 0.138 ms, bit-identical to composite reference);
+#: ``C = 192`` (TH=32, PX=8, M=256, BN=96) beats composite by 1.11x (0.278 -> 0.251 ms). ``C = 512`` stays on
+#: the composite reference (producer + int8_linear = 0.421 ms vs 0.529 ms fused).
+DWPWQ_TILE: dict[tuple[int, int], dict[int, tuple[int, int, int]]] = {(9, 0): {128: (4, 16, 4), 192: (4, 32, 2)}}
+_SM90_DWPW_MXFP8_CHANNELS = (128, 192, 512)
+_SM90_DWPW_MXFP8_TH = {128: 16, 192: 32, 512: 32}
 _GRID_LIMIT = 65535
 
 
@@ -143,6 +145,31 @@ def _depthwise_library() -> ctypes.CDLL | None:
 @torch.compiler.assume_constant_result
 def _depthwise_available() -> bool:
     return _depthwise_library() is not None
+
+
+def _depthwise_sm90_library() -> ctypes.CDLL | None:
+    library = load("depthwise_sm90")
+    if library is not None and not getattr(library, "_flashim_ready", False):
+        library.launch_dw5x5_relu_bf16.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int] * 7 + [ctypes.c_void_p]
+        library.launch_dw5x5_relu_bf16.restype = ctypes.c_int
+        library.launch_dw5x5_relu_mxfp8.argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_int] * 7 + [ctypes.c_void_p]
+        library.launch_dw5x5_relu_mxfp8.restype = ctypes.c_int
+        library.launch_dwpw_mxfp8_sm90.argtypes = [ctypes.c_void_p] * 7 + [ctypes.c_int] * 5 + [ctypes.c_void_p]
+        library.launch_dwpw_mxfp8_sm90.restype = ctypes.c_int
+        library.launch_dwpw_int8_sm90.argtypes = [ctypes.c_void_p] * 8 + [ctypes.c_int] * 5 + [ctypes.c_void_p]
+        library.launch_dwpw_int8_sm90.restype = ctypes.c_int
+        library._flashim_ready = True
+    return library
+
+
+@torch.compiler.assume_constant_result
+def _depthwise_sm90_available() -> bool:
+    return _depthwise_sm90_library() is not None
+
+
+def _sm90_cy(width: int) -> int:
+    """Column groups per CTA for sm_90 depthwise producers (measured on H800 across roma/romav2 shapes)."""
+    return 4 if width >= 320 else (2 if width >= 128 else 1)
 
 
 def launch_depthwise5x5_relu_int8(value: Tensor, weight: Tensor, bias: Tensor, scale: Tensor, tile: tuple[int, int, int]) -> Tensor:
@@ -297,8 +324,16 @@ def _dwpw_int8(
         value = value.clone(memory_format=torch.channels_last)
     if dw_weight.data_ptr() % 4 or pw_weight.data_ptr() % 4:
         dw_weight, pw_weight = dw_weight.clone(), pw_weight.clone()
-    tile = DWPWQ_TILE[torch.cuda.get_device_capability(value.device)][value.shape[1]]
-    return launch_dypw(value, dw_weight, dw_bias, pw_weight, pw_wscale, pw_bias, scale, tile).permute(0, 3, 1, 2)
+    batch, channels, height, width = value.shape
+    out = torch.empty((batch, height, width, channels), device=value.device, dtype=torch.bfloat16)
+    code = _depthwise_sm90_library().launch_dwpw_int8_sm90(
+        value.data_ptr(), dw_weight.data_ptr(), dw_bias.data_ptr(), pw_weight.data_ptr(), pw_wscale.data_ptr(),
+        pw_bias.data_ptr(), scale.reshape(1).data_ptr(), out.data_ptr(), batch, height, width, channels, 0,
+        torch.cuda.current_stream(value.device).cuda_stream,
+    )
+    if code != 0:
+        raise RuntimeError(f"dwpw_int8_sm90 launch failed (code {code}) for {tuple(value.shape)}")
+    return out.permute(0, 3, 1, 2)
 
 
 @_dwpw_int8.register_fake
@@ -322,7 +357,7 @@ def _dypw_blocked(value: Tensor, dw_weight: Tensor, dw_bias: Tensor, pw_weight: 
         and pw_weight.is_contiguous() and tuple(pw_weight.shape) == (channels, channels)
         and pw_bias.dtype == torch.bfloat16 and pw_bias.is_contiguous() and tuple(pw_bias.shape) == (channels,)
         and scale.dtype == torch.float32 and scale.numel() == 1
-        and _depthwise_available()  # nvcc build (once, cached); a failed build falls through to the next impl
+        and _depthwise_sm90_available()  # nvcc build (once, cached); a failed build falls through to the next impl
     ):
         return None
     batch, _, height, _ = value.shape
@@ -368,3 +403,150 @@ def _depthwise5x5_relu_pointwise_int8_cuda(
     quantized = ops.depthwise5x5_relu_int8(value, dw_weight, dw_bias, scale)
     out = ops.int8_linear(quantized, pw_weight, scale, pw_wscale, pw_bias)
     return out.reshape(batch, height, width, channels).permute(0, 3, 1, 2)
+
+
+# -- Hopper sm_90 depthwise 5x5 BF16 / MXFP8 producers and fused MXFP8 block (``csrc/depthwise_sm90.cu``) --------
+
+
+@torch.library.custom_op("flashim::depthwise5x5_relu_cuda", mutates_args=())
+def _depthwise5x5_relu(value: Tensor, weight: Tensor, bias: Tensor) -> Tensor:
+    if value.data_ptr() % 4:
+        value = value.clone(memory_format=torch.channels_last)
+    if weight.data_ptr() % 4:
+        weight = weight.clone()
+    batch, channels, height, width = value.shape
+    out = torch.empty((batch, height, width, channels), device=value.device, dtype=torch.bfloat16)
+    code = _depthwise_sm90_library().launch_dw5x5_relu_bf16(
+        value.data_ptr(), weight.data_ptr(), bias.data_ptr(), out.data_ptr(),
+        batch, height, width, channels, 4, 8, _sm90_cy(width),
+        torch.cuda.current_stream(value.device).cuda_stream,
+    )
+    if code != 0:
+        raise RuntimeError(f"depthwise5x5_relu_cuda launch failed (code {code}) for {tuple(value.shape)}")
+    return out
+
+
+@_depthwise5x5_relu.register_fake
+def _(value: Tensor, weight: Tensor, bias: Tensor) -> Tensor:
+    batch, channels, height, width = value.shape
+    return value.new_empty((batch, height, width, channels), dtype=torch.bfloat16)
+
+
+def _dw_bf16_sm90_eligible(value: Tensor, weight: Tensor, bias: Tensor) -> bool:
+    if value.ndim != 4 or value.dtype != torch.bfloat16 or value.shape[1] % 64:
+        return False
+    batch, channels, height, _ = value.shape
+    return (
+        value.is_contiguous(memory_format=torch.channels_last)
+        and tuple(weight.shape) == (25, channels) and weight.dtype == torch.bfloat16 and weight.is_contiguous()
+        and tuple(bias.shape) == (channels,) and bias.dtype == torch.float32 and bias.is_contiguous()
+        and batch * -(-height // 8) <= _GRID_LIMIT
+        and _depthwise_sm90_available()
+    )
+
+
+@ops.depthwise5x5_relu.register(
+    "cuda", device=_HOPPER, requires=[Feature.NVCC], priority=1, when=_dw_bf16_sm90_eligible,
+)
+def _depthwise5x5_relu_impl(value: Tensor, weight: Tensor, bias: Tensor) -> Tensor:
+    return _depthwise5x5_relu(value, weight, bias)
+
+
+@torch.library.custom_op("flashim::depthwise5x5_relu_mxfp8_cuda", mutates_args=())
+def _depthwise5x5_relu_mxfp8(value: Tensor, weight: Tensor, bias: Tensor) -> tuple[Tensor, Tensor]:
+    if value.data_ptr() % 4:
+        value = value.clone(memory_format=torch.channels_last)
+    if weight.data_ptr() % 4:
+        weight = weight.clone()
+    batch, channels, height, width = value.shape
+    rows = batch * height * width
+    scale_tiles = (channels // 32 + 3) // 4
+    padded_rows = (rows + 127) // 128 * 128
+    quantized = torch.empty((rows, channels), device=value.device, dtype=torch.float8_e4m3fn)
+    scale_bits = torch.zeros(padded_rows * scale_tiles * 4, device=value.device, dtype=torch.uint8)
+    code = _depthwise_sm90_library().launch_dw5x5_relu_mxfp8(
+        value.data_ptr(), weight.data_ptr(), bias.data_ptr(), quantized.data_ptr(), scale_bits.data_ptr(),
+        batch, height, width, channels, 4, 8, _sm90_cy(width),
+        torch.cuda.current_stream(value.device).cuda_stream,
+    )
+    if code != 0:
+        raise RuntimeError(f"depthwise5x5_relu_mxfp8_cuda launch failed (code {code}) for {tuple(value.shape)}")
+    return quantized, scale_bits.view(torch.float8_e8m0fnu)
+
+
+@_depthwise5x5_relu_mxfp8.register_fake
+def _(value: Tensor, weight: Tensor, bias: Tensor) -> tuple[Tensor, Tensor]:
+    batch, channels, height, width = value.shape
+    rows = batch * height * width
+    scale_tiles = (channels // 32 + 3) // 4
+    padded_rows = (rows + 127) // 128 * 128
+    return (
+        value.new_empty((rows, channels), dtype=torch.float8_e4m3fn),
+        value.new_empty((padded_rows * scale_tiles * 4,), dtype=torch.float8_e8m0fnu),
+    )
+
+
+@ops.depthwise5x5_relu_mxfp8.register(
+    "cuda", device=_HOPPER, requires=[Feature.NVCC, Feature.FP8_E4M3], priority=2, when=_dw_bf16_sm90_eligible,
+)
+def _depthwise5x5_relu_mxfp8_impl(value: Tensor, weight: Tensor, bias: Tensor) -> tuple[Tensor, Tensor]:
+    return _depthwise5x5_relu_mxfp8(value, weight, bias)
+
+
+@torch.library.custom_op("flashim::dwpw_mxfp8_cuda", mutates_args=())
+def _dwpw_mxfp8(
+    value: Tensor, dw_weight: Tensor, dw_bias: Tensor, pw_weight: Tensor, pw_scale_u8: Tensor, pw_bias: Tensor
+) -> Tensor:
+    if value.data_ptr() % 4:
+        value = value.clone(memory_format=torch.channels_last)
+    if dw_weight.data_ptr() % 4 or pw_weight.data_ptr() % 4:
+        dw_weight, pw_weight = dw_weight.clone(), pw_weight.clone()
+    batch, channels, height, width = value.shape
+    out = torch.empty((batch, height, width, channels), device=value.device, dtype=torch.bfloat16)
+    code = _depthwise_sm90_library().launch_dwpw_mxfp8_sm90(
+        value.data_ptr(), dw_weight.data_ptr(), dw_bias.data_ptr(), pw_weight.data_ptr(), pw_scale_u8.data_ptr(),
+        pw_bias.data_ptr(), out.data_ptr(), batch, height, width, channels, 0,
+        torch.cuda.current_stream(value.device).cuda_stream,
+    )
+    if code != 0:
+        raise RuntimeError(f"dwpw_mxfp8_sm90 launch failed (code {code}) for {tuple(value.shape)}")
+    return out.permute(0, 3, 1, 2)
+
+
+@_dwpw_mxfp8.register_fake
+def _(
+    value: Tensor, dw_weight: Tensor, dw_bias: Tensor, pw_weight: Tensor, pw_scale_u8: Tensor, pw_bias: Tensor
+) -> Tensor:
+    batch, channels, height, width = value.shape
+    return value.new_empty((batch, height, width, channels), dtype=torch.bfloat16).permute(0, 3, 1, 2)
+
+
+def _dwpw_mxfp8_sm90_eligible(
+    value, dw_weight, dw_bias, pw_weight, pw_scale_swizzled, pw_scale_u8, pw_bias
+) -> bool:
+    if value.ndim != 4 or value.dtype != torch.bfloat16 or value.shape[1] not in _SM90_DWPW_MXFP8_CHANNELS:
+        return False
+    batch, channels, height, _ = value.shape
+    th = _SM90_DWPW_MXFP8_TH[channels]
+    return (
+        value.is_contiguous(memory_format=torch.channels_last)
+        and dw_weight.dtype == torch.bfloat16 and dw_weight.is_contiguous() and tuple(dw_weight.shape) == (25, channels)
+        and dw_bias.dtype == torch.float32 and dw_bias.is_contiguous() and tuple(dw_bias.shape) == (channels,)
+        and pw_weight.dtype == torch.float8_e4m3fn and pw_weight.is_contiguous()
+        and tuple(pw_weight.shape) == (channels, channels)
+        and pw_scale_u8.dtype == torch.uint8 and pw_scale_u8.is_contiguous()
+        and tuple(pw_scale_u8.shape) == (channels, channels // 32)
+        and pw_bias.dtype == torch.bfloat16 and pw_bias.is_contiguous() and tuple(pw_bias.shape) == (channels,)
+        and batch * -(-height // th) <= _GRID_LIMIT
+        and _depthwise_sm90_available()
+    )
+
+
+@ops.depthwise5x5_relu_pointwise_mxfp8.register(
+    "cuda", device=_HOPPER, requires=[Feature.NVCC, Feature.MMA_SYNC, Feature.FP8_E4M3],
+    priority=1, when=_dwpw_mxfp8_sm90_eligible,
+)
+def _dwpw_mxfp8_impl(
+    value, dw_weight, dw_bias, pw_weight, pw_scale_swizzled, pw_scale_u8, pw_bias
+) -> Tensor:
+    return _dwpw_mxfp8(value, dw_weight, dw_bias, pw_weight, pw_scale_u8, pw_bias)
