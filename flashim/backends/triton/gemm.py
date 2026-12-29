@@ -297,6 +297,7 @@ def _int8_gemm_kernel(
     BLOCK_K: tl.constexpr,
     GROUP_M: tl.constexpr,
     OUT_FP16: tl.constexpr = False,
+    EVEN_K: tl.constexpr = False,
 ):
     """``int8[M,K] x int8[N,K]^T`` with INT32 accumulation; epilogue ``acc * (a_scale * w_scale[n]) + bias`` (then ReLU
     with ``RELU``: it commutes with the BF16 rounding, so it equals a separate ReLU pass bit for bit). ``ROW_SCALE``:
@@ -321,9 +322,13 @@ def _int8_gemm_kernel(
     b_ptrs = b_ptr + offs_n[None, :].to(tl.int64) * K + offs_k[:, None]
     accumulator = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.int32)
     for k0 in range(0, K, BLOCK_K):
-        k_mask = offs_k < K - k0
-        a = tl.load(a_ptrs, mask=mask_m[:, None] & k_mask[None, :], other=0)
-        b = tl.load(b_ptrs, mask=mask_n[None, :] & k_mask[:, None], other=0)
+        if EVEN_K:
+            a = tl.load(a_ptrs, mask=mask_m[:, None], other=0)
+            b = tl.load(b_ptrs, mask=mask_n[None, :], other=0)
+        else:
+            k_mask = offs_k < K - k0
+            a = tl.load(a_ptrs, mask=mask_m[:, None] & k_mask[None, :], other=0)
+            b = tl.load(b_ptrs, mask=mask_n[None, :] & k_mask[:, None], other=0)
         accumulator = tl.dot(a, b, accumulator, out_dtype=tl.int32)
         a_ptrs += BLOCK_K
         b_ptrs += BLOCK_K
@@ -352,25 +357,60 @@ def _int8_gemm_kernel(
     tl.store(out_ptr + offsets, out.to(out_tl), mask=mask)
 
 
+_DEVICE_INFO: dict[int, tuple[tuple[int, int] | None, int]] = {}
+_INT8_GEMM_LAUNCH_CACHE: dict[tuple, tuple] = {}
+_GET_RAW_STREAM = getattr(torch._C, "_cuda_getCurrentRawStream", None)
+
+
+def _device_info(device: torch.device) -> tuple[tuple[int, int] | None, int]:
+    idx = device.index
+    if idx is None:
+        idx = torch.cuda.current_device()
+    info = _DEVICE_INFO.get(idx)
+    if info is None:
+        cap = platform_for(device).capability
+        sms = torch.cuda.get_device_properties(idx).multi_processor_count if device.type == "cuda" else 0
+        info = (cap, sms)
+        _DEVICE_INFO[idx] = info
+    return info
+
+
 def _int8_gemm_config(
     rows: int, n: int, small_tiles: bool = False, four_warps: bool = False, *, k: int = 0, sm90: bool = False,
-    sm120: bool = False,
+    sm120: bool = False, gelu: bool = False, residual: bool = False, num_sms: int = 0,
 ) -> tuple[int, int, int, int, int]:
     """(BLOCK_M, BLOCK_N, BLOCK_K, num_warps, num_stages). ``small_tiles`` (sm_89, sm_90): 4-warp 64-row tiles
     measured faster than 128 x 128 with 8 warps on an L20 (exact INT32 accumulation: bit-identical), e.g. 2505 x 1024
     -> 3072 0.088 -> 0.077 ms, 2505 x 4096 -> 1024 0.114 -> 0.103, 131072 x 512 -> 512 0.341 -> 0.320 (64 x 128); N <=
-    256 is flat. On an H20 the same picks win too: 0.079 -> 0.065, 0.122 -> 0.091, 0.328 -> 0.267 ms, and 16464 x 4608
-    -> 512 0.314 -> 0.286. ``four_warps`` (sm_87): on a Jetson AGX Orin the 128 x 128 tile wins, with 4 warps instead
+    256 is flat. ``four_warps`` (sm_87): on a Jetson AGX Orin the 128 x 128 tile wins, with 4 warps instead
     of 8 (the 64-row picks above are 7-25% slower there): 2505 x 1024 -> 1024 0.126 -> 0.121 ms, 2505 x 1024 -> 4096
     0.489 -> 0.451, 2505 x 4096 -> 1024 0.410 -> 0.368, 10020 x 1024 -> 1024 0.480 -> 0.440, 131072 x 512 -> 512 1.734 ->
-    1.693. ``sm90`` (an H20) adds the small-N rule for the decoders' 1x1 convolutions (``n < 512``, which the default
-    tile below runs as 128 x 128 x 8 warps: mostly idle columns): 64 x 64 x 64 with 4 warps, and for ``n <= 32``
-    128 x 64 (K block 128 when ``k >= 96``). In situ (CUDA graph, L2-warm, real call sites at 1200 px) dedode-g's
-    decoder GEMMs take 0.82 ms less per extract (65856 x 256 -> 256 0.057 -> 0.043 ms, 263424 x 64 -> 256
-    0.104 -> 0.048, 1053696 x 32 -> 96 0.262 -> 0.100, 1053696 x 64 -> 64 0.163 -> 0.090); on an L20 the same rule is
-    within noise (-0.02 ms), so it stays H20-only. ``sm120`` (RTX 5070 Ti): 128 x 64 x 64 with 4 warps avoids
-    under-utilizing the 70 SMs on medium shapes (512 <= rows <= 1536, 512 <= n <= 1536: 1536x4096->1024 67.5 ->
-    61.6 us, 768x768->1536 26.8 -> 24.4 us). Exact (INT32 accumulation: bit-identical)."""
+    1.693. ``sm90`` (Hopper: H800 132 SMs / H20 78 SMs): for ``k >= 128``, ``BLOCK_K=128`` issues four INT8 ``wgmma``
+    instructions per K-step and beats ``BLOCK_K=64`` across all shapes (measured on H800, bit-identical):
+    ``(128, 128, 128, 8, 3)`` when the grid fills at least one wave of SMs (5377x4096->1024 104.3 -> 52.0 us = 869 TOPS,
+    2505x1024->4096 47.6 -> 30.6 us, 16464x4608->512 163.1 -> 74.6 us), ``(64, 64, 128, 4, 4)`` when fewer 128x128 tiles
+    exist (768x4096->1024 37.4 -> 16.6 us, 1024x256->256 8.5 -> 6.3 us); fused ``gelu`` / ``residual`` use 64x128 or
+    128x64 with 4 warps to avoid register spills (r=255, sp=18 on 128x128 -> r<=164, sp=0: 5377x1024->4096+gelu
+    114.3 -> 87.6 us, 5377x4096->1024+res 94.1 -> 55.1 us, 2402x4096->1024+res 41.1 -> 28.5 us, 768x1024->4096+gelu
+    30.2 -> 16.6 us). Small-K (``k < 128``) keeps the H20 1x1 decoder rule (64x64x64, or 128x64 for ``n <= 32``).
+    ``sm120`` (RTX 5070 Ti): 128 x 64 x 64 with 4 warps avoids under-utilizing the 70 SMs on medium shapes
+    (512 <= rows <= 1536, 512 <= n <= 1536: 1536x4096->1024 67.5 -> 61.6 us, 768x768->1536 26.8 -> 24.4 us). Exact
+    (INT32 accumulation: bit-identical)."""
+    if sm90 and k >= 128:
+        sms = num_sms or 132
+        if gelu:
+            if rows >= 2048:
+                return 128, 64, 128, 4, 3
+            if ((rows + 63) // 64) * ((n + 127) // 128) >= sms:
+                return 64, 128, 128, 4, 3
+            return 64, 64, 128, 4, 4 if k >= 512 else 3
+        if residual:
+            if ((rows + 63) // 64) * ((n + 127) // 128) >= sms:
+                return 64, 128, 128, 4, 3
+            return 64, 64, 128, 4, 4 if k >= 512 else 3
+        if ((rows + 127) // 128) * ((n + 127) // 128) >= sms:
+            return 128, 128, 128, 8, 3
+        return 64, 64, 128, 4, 4 if k >= 512 else 3
     if sm90 and rows >= 2048 and n < 512:
         tiny = n <= 32
         return 128 if tiny else 64, 64, 128 if tiny and k >= 96 else 64, 4, 3
@@ -395,31 +435,85 @@ def int8_gemm_bf16(
     n = weight.shape[0]
     dtype = out_dtype if out_dtype is not None else (residual.dtype if residual is not None else torch.bfloat16)
     out = torch.empty(rows, n, device=a.device, dtype=dtype)
-    cap = platform_for(a.device).capability
+    if torch.compiler.is_compiling():
+        cap = platform_for(a.device).capability
+        num_sms = 132 if cap == (9, 0) else 0
+    else:
+        cap, num_sms = _device_info(a.device)
+    sm90 = cap == (9, 0)
     block_m, block_n, block_k, num_warps, num_stages = config or _int8_gemm_config(
-        rows, n, cap in ((8, 9), (9, 0)), cap == (8, 7), k=k, sm90=cap == (9, 0), sm120=cap == (12, 0),
+        rows, n, cap in ((8, 9), (9, 0)), cap == (8, 7), k=k, sm90=sm90, sm120=cap == (12, 0),
+        gelu=gelu, residual=residual is not None, num_sms=num_sms,
     )
-    _int8_gemm_kernel[(triton.cdiv(rows, block_m) * triton.cdiv(n, block_n),)](
+    has_bias = bias is not None
+    has_res = residual is not None
+    row_scale = a_scale.numel() != 1
+    even_k = k % block_k == 0
+    group_m = 4 if sm90 and block_m == 128 and block_n == 128 else 8
+    out_fp16 = dtype == torch.float16
+    grid_x = ((rows + block_m - 1) // block_m) * ((n + block_n - 1) // block_n)
+    bias_t = bias if has_bias else out
+    res_t = residual if has_res else out
+
+    # Eager fast path: invoke the cached Triton CompiledKernel directly (~4 us vs ~14 us through JITFunction)
+    # when all pointers are 16-byte aligned. Under torch.compile, always trace the standard JITFunction call.
+    if not torch.compiler.is_compiling() and _GET_RAW_STREAM is not None:
+        aligned = (
+            (a.data_ptr() | weight.data_ptr() | a_scale.data_ptr() | w_scale.data_ptr()
+             | out.data_ptr() | bias_t.data_ptr() | res_t.data_ptr()) & 15
+        ) == 0
+        if aligned:
+            dev_idx = a.device.index
+            if dev_idx is None:
+                dev_idx = torch.cuda.current_device()
+            key = (
+                dev_idx, k, has_bias, relu, gelu, has_res, row_scale, even_k,
+                block_m, block_n, block_k, group_m, out_fp16, num_warps, num_stages,
+                bias_t.dtype, rows == 1, (rows & 15) == 0, n == 1, (n & 15) == 0,
+            )
+            cached = _INT8_GEMM_LAUNCH_CACHE.get(key)
+            if cached is not None:
+                run_fn, fn_handle, packed_md = cached
+                run_fn(
+                    grid_x, 1, 1, _GET_RAW_STREAM(dev_idx), fn_handle, packed_md, None, None, None,
+                    a, weight, a_scale, w_scale, bias_t, out, res_t, rows, n,
+                    k, has_bias, relu, gelu, has_res, row_scale,
+                    block_m, block_n, block_k, group_m, out_fp16, even_k,
+                )
+                return out
+            ck = _int8_gemm_kernel[(grid_x,)](
+                a, weight, a_scale, w_scale, bias_t, out, res_t, rows, n,
+                K=k, HAS_BIAS=has_bias, RELU=relu, GELU=gelu, RESIDUAL=has_res, ROW_SCALE=row_scale,
+                BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=block_k, GROUP_M=group_m,
+                OUT_FP16=out_fp16, EVEN_K=even_k, num_warps=num_warps, num_stages=num_stages,
+                **(gelu_launch_kwargs(a.device) if gelu else {}),
+            )
+            if hasattr(ck, "run") and hasattr(ck, "function") and hasattr(ck, "packed_metadata"):
+                _INT8_GEMM_LAUNCH_CACHE[key] = (ck.run, ck.function, ck.packed_metadata)
+            return out
+
+    _int8_gemm_kernel[(grid_x,)](
         a,
         weight,
         a_scale,
         w_scale,
-        bias if bias is not None else out,
+        bias_t,
         out,
-        residual if residual is not None else out,
+        res_t,
         rows,
         n,
         K=k,
-        HAS_BIAS=bias is not None,
+        HAS_BIAS=has_bias,
         RELU=relu,
         GELU=gelu,
-        RESIDUAL=residual is not None,
-        ROW_SCALE=a_scale.numel() != 1,
+        RESIDUAL=has_res,
+        ROW_SCALE=row_scale,
         BLOCK_M=block_m,
         BLOCK_N=block_n,
         BLOCK_K=block_k,
-        GROUP_M=8,
-        OUT_FP16=dtype == torch.float16,
+        GROUP_M=group_m,
+        OUT_FP16=out_fp16,
+        EVEN_K=even_k,
         num_warps=num_warps,
         num_stages=num_stages,
         **(gelu_launch_kwargs(a.device) if gelu else {}),
@@ -436,6 +530,7 @@ def _int8_gemm_store_kernel(
     a_ptr, b_ptr, a_scale_ptr, w_scale_ptr, bias_ptr, out_ptr, out2_ptr, aux_ptr, aux2_ptr, rows, N,
     K: tl.constexpr, HAS_BIAS: tl.constexpr, MODE: tl.constexpr, LDO: tl.constexpr, HALF, HEADS: tl.constexpr,
     HEAD_DIM: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr, GROUP_M: tl.constexpr,
+    EVEN_K: tl.constexpr = False,
 ):
     """:func:`_int8_gemm_kernel`'s ``y = bf16(acc * a_scale * w_scale[n] + bias)`` (static ``a_scale``), stored by
     ``MODE``: ``STORE_QUANTIZE`` static INT8 of ``y`` (scale at ``aux``: reciprocal multiply, half to even, +-127, as
@@ -461,9 +556,13 @@ def _int8_gemm_store_kernel(
     b_ptrs = b_ptr + offs_n[None, :].to(tl.int64) * K + offs_k[:, None]
     accumulator = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.int32)
     for k0 in range(0, K, BLOCK_K):
-        k_mask = offs_k < K - k0
-        a = tl.load(a_ptrs, mask=mask_m[:, None] & k_mask[None, :], other=0)
-        b = tl.load(b_ptrs, mask=mask_n[None, :] & k_mask[:, None], other=0)
+        if EVEN_K:
+            a = tl.load(a_ptrs, mask=mask_m[:, None], other=0)
+            b = tl.load(b_ptrs, mask=mask_n[None, :], other=0)
+        else:
+            k_mask = offs_k < K - k0
+            a = tl.load(a_ptrs, mask=mask_m[:, None] & k_mask[None, :], other=0)
+            b = tl.load(b_ptrs, mask=mask_n[None, :] & k_mask[:, None], other=0)
         accumulator = tl.dot(a, b, accumulator, out_dtype=tl.int32)
         a_ptrs += BLOCK_K
         b_ptrs += BLOCK_K
@@ -514,15 +613,21 @@ def int8_gemm_store(
     epilogue rounding, so the stored values do not depend on them)."""
     rows, k = a.shape
     n = weight.shape[0]
+    if torch.compiler.is_compiling():
+        cap = platform_for(a.device).capability
+        num_sms = 132 if cap == (9, 0) else 0
+    else:
+        cap, num_sms = _device_info(a.device)
+    sm90 = cap == (9, 0)
     block_m, block_n, block_k, num_warps, num_stages = _int8_gemm_config(
-        rows, n, _is_sm89(a.device) or _is_sm90(a.device), platform_for(a.device).capability == (8, 7), k=k,
-        sm90=_is_sm90(a.device),
+        rows, n, cap in ((8, 9), (9, 0)), cap == (8, 7), k=k, sm90=sm90, num_sms=num_sms,
     )
     _int8_gemm_store_kernel[(triton.cdiv(rows, block_m) * triton.cdiv(n, block_n),)](
         a, weight, a_scale, w_scale, bias if bias is not None else out, out, out2 if out2 is not None else out,
         aux if aux is not None else out, aux2 if aux2 is not None else out, rows, n, K=k, HAS_BIAS=bias is not None,
         MODE=mode, LDO=out.stride(0) if mode == STORE_QUANTIZE else 0, HALF=half, HEADS=heads, HEAD_DIM=head_dim,
-        BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=block_k, GROUP_M=8, num_warps=num_warps, num_stages=num_stages,
+        BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=block_k, GROUP_M=8, EVEN_K=k % block_k == 0,
+        num_warps=num_warps, num_stages=num_stages,
     )
 
 
