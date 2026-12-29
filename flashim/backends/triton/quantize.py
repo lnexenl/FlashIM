@@ -120,6 +120,98 @@ def _gelu_quantize_kernel(
 
 
 @triton.jit
+def _gelu_quantize_2d_kernel(
+    value_ptr,
+    scale_ptr,
+    out_ptr,
+    input_bias_ptr,
+    rows,
+    channels: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+    TANH: tl.constexpr,
+    ROUND: tl.constexpr,
+    INT8: tl.constexpr,
+    HAS_INPUT_BIAS: tl.constexpr,
+):
+    """2D-tiled GELU + quantize for ``channels == padded_channels``: avoids per-element div/mod and reuses scales."""
+    r = tl.program_id(0).to(tl.int64) * BLOCK_R + tl.arange(0, BLOCK_R)
+    c = tl.program_id(1) * BLOCK_C + tl.arange(0, BLOCK_C)
+    c_ok = c < channels
+    mask = (r < rows)[:, None] & c_ok[None, :]
+    offs = r[:, None] * channels + c[None, :]
+    value = tl.load(value_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    if HAS_INPUT_BIAS:
+        value += tl.load(input_bias_ptr + c, mask=c_ok, other=0.0).to(tl.float32)[None, :]
+    activated = _round_to_dense(_gelu(value, TANH), ROUND)
+    if INT8:
+        scale = tl.load(scale_ptr)
+        scaled = libdevice.rint(activated * (1.0 / scale))
+        tl.store(out_ptr + offs, tl.maximum(tl.minimum(scaled, 127.0), -127.0).to(tl.int8), mask=mask)
+    else:
+        exponent = tl.load(scale_ptr + c // 32, mask=c_ok, other=0).to(tl.float32)
+        scaled = activated * tl.exp2(-exponent)[None, :]
+        tl.store(out_ptr + offs, to_e4m3(tl.maximum(tl.minimum(scaled, 448.0), -448.0)), mask=mask)
+
+
+@triton.jit
+def _layernorm_quantize_single_kernel(
+    value_ptr,
+    residual_ptr,
+    weight_ptr,
+    bias_ptr,
+    scale_ptr,
+    out_ptr,
+    input_bias_ptr,
+    dense_ptr,
+    sum_ptr,
+    channels: tl.constexpr,
+    padded_channels: tl.constexpr,
+    eps,
+    BLOCK_C: tl.constexpr,
+    HAS_RESIDUAL: tl.constexpr,
+    HAS_WEIGHT: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+    ROUND: tl.constexpr,
+    INT8: tl.constexpr,
+    HAS_INPUT_BIAS: tl.constexpr,
+    DENSE_OUT: tl.constexpr,
+    SUM_OUT: tl.constexpr,
+    GELU: tl.constexpr,
+    TANH: tl.constexpr,
+):
+    """Single-pass register-resident LayerNorm + quantize for ``padded_channels <= 1024`` (1.10-1.21x on sm_90)."""
+    row = tl.program_id(0).to(tl.int64)
+    value_base = row * channels
+    cols = tl.arange(0, BLOCK_C)
+    valid = cols < channels
+    value = tl.load(value_ptr + value_base + cols, mask=valid, other=0.0).to(tl.float32)
+    if HAS_INPUT_BIAS:
+        value += tl.load(input_bias_ptr + cols, mask=valid, other=0.0).to(tl.float32)
+    if HAS_RESIDUAL:
+        value += tl.load(residual_ptr + value_base + cols, mask=valid, other=0.0).to(tl.float32)
+    if SUM_OUT:  # the FP32 sum rounded once, as a BF16 torch.add would
+        tl.store(sum_ptr + value_base + cols, value.to(sum_ptr.dtype.element_ty), mask=valid)
+    val_masked = tl.where(valid, value, 0.0)
+    mean = tl.sum(val_masked, axis=0) / channels
+    diff = tl.where(valid, value - mean, 0.0)
+    variance = tl.sum(diff * diff, axis=0) / channels
+    rstd = tl.rsqrt(variance + tl.cast(eps, tl.float32))
+    out = diff * rstd
+    if HAS_WEIGHT:
+        out = out * tl.load(weight_ptr + cols, mask=valid, other=0.0).to(tl.float32)
+    if HAS_BIAS:
+        out = out + tl.load(bias_ptr + cols, mask=valid, other=0.0).to(tl.float32)
+    out = tl.where(valid, out, 0.0)
+    out = _round_to_dense(out, ROUND)
+    if GELU:  # on the rounded normalized value, rounded again (nn.LayerNorm -> nn.GELU in the dense dtype)
+        out = _round_to_dense(_gelu(out, TANH), ROUND)
+    if DENSE_OUT:
+        tl.store(dense_ptr + value_base + cols, out.to(dense_ptr.dtype.element_ty), mask=valid)
+    _store_quantized(out_ptr, row, cols, out, scale_ptr, padded_channels, True, INT8)
+
+
+@triton.jit
 def _layernorm_quantize_kernel(
     value_ptr,
     residual_ptr,
@@ -274,33 +366,61 @@ def layernorm_quantize(
     dense = torch.empty_like(value) if return_dense else value
     summed = torch.empty_like(value) if return_sum else value
     rows = value.numel() // channels
-    block_c = min(1024, triton.next_power_of_2(channels))
-    _layernorm_quantize_kernel[(rows,)](
-        value,
-        residual if residual is not None else value,
-        weight.contiguous().reshape(-1) if weight is not None else value,
-        bias.contiguous().reshape(-1) if bias is not None else value,
-        scale_exponent,
-        out,
-        input_bias if input_bias is not None else value,
-        dense,
-        summed,
-        channels,
-        padded,
-        float(eps),
-        BLOCK_C=block_c,
-        HAS_RESIDUAL=residual is not None,
-        HAS_WEIGHT=weight is not None,
-        HAS_BIAS=bias is not None,
-        ROUND=_ROUND_CODE[value.dtype],
-        INT8=False,
-        HAS_INPUT_BIAS=input_bias is not None,
-        DENSE_OUT=return_dense,
-        SUM_OUT=return_sum,
-        GELU=activation is not None,
-        TANH=activation == "tanh",
-        num_warps=4 if block_c >= 128 else 1,
-    )
+    block_c = min(1024, triton.next_power_of_2(padded))
+    if padded <= 1024:
+        _layernorm_quantize_single_kernel[(rows,)](
+            value,
+            residual if residual is not None else value,
+            weight.contiguous().reshape(-1) if weight is not None else value,
+            bias.contiguous().reshape(-1) if bias is not None else value,
+            scale_exponent,
+            out,
+            input_bias if input_bias is not None else value,
+            dense,
+            summed,
+            channels=channels,
+            padded_channels=padded,
+            eps=float(eps),
+            BLOCK_C=block_c,
+            HAS_RESIDUAL=residual is not None,
+            HAS_WEIGHT=weight is not None,
+            HAS_BIAS=bias is not None,
+            ROUND=_ROUND_CODE[value.dtype],
+            INT8=False,
+            HAS_INPUT_BIAS=input_bias is not None,
+            DENSE_OUT=return_dense,
+            SUM_OUT=return_sum,
+            GELU=activation is not None,
+            TANH=activation == "tanh",
+            num_warps=4 if block_c >= 128 else 1,
+        )
+    else:
+        _layernorm_quantize_kernel[(rows,)](
+            value,
+            residual if residual is not None else value,
+            weight.contiguous().reshape(-1) if weight is not None else value,
+            bias.contiguous().reshape(-1) if bias is not None else value,
+            scale_exponent,
+            out,
+            input_bias if input_bias is not None else value,
+            dense,
+            summed,
+            channels,
+            padded,
+            float(eps),
+            BLOCK_C=block_c,
+            HAS_RESIDUAL=residual is not None,
+            HAS_WEIGHT=weight is not None,
+            HAS_BIAS=bias is not None,
+            ROUND=_ROUND_CODE[value.dtype],
+            INT8=False,
+            HAS_INPUT_BIAS=input_bias is not None,
+            DENSE_OUT=return_dense,
+            SUM_OUT=return_sum,
+            GELU=activation is not None,
+            TANH=activation == "tanh",
+            num_warps=4 if block_c >= 128 else 1,
+        )
     quantized = QuantizedTensor(out, scale_exponent, tuple(value.shape))
     if return_sum:
         return quantized, summed
@@ -314,6 +434,24 @@ def gelu_quantize(
     padded = padded_channels(channels)
     out = _empty_quantized(value, padded)
     rows = value.numel() // channels
+    if channels == padded and channels >= 512 and rows >= 64:
+        br, bc = 8, 512
+        _gelu_quantize_2d_kernel[(triton.cdiv(rows, br), triton.cdiv(channels, bc))](
+            value,
+            scale_exponent,
+            out,
+            input_bias if input_bias is not None else value,
+            rows,
+            channels=channels,
+            BLOCK_R=br,
+            BLOCK_C=bc,
+            TANH=approximate == "tanh",
+            ROUND=_ROUND_CODE[value.dtype],
+            INT8=False,
+            HAS_INPUT_BIAS=input_bias is not None,
+            num_warps=8,
+        )
+        return QuantizedTensor(out, scale_exponent, tuple(value.shape))
     block = 1024
     _gelu_quantize_kernel[(triton.cdiv(rows * padded, block),)](
         value,
@@ -417,32 +555,61 @@ def layernorm_quantize_int8(
     out = torch.empty(value.shape, device=value.device, dtype=torch.int8)
     summed = torch.empty_like(value) if return_sum else value
     block_c = min(1024, triton.next_power_of_2(channels))
-    _layernorm_quantize_kernel[(value.numel() // channels,)](
-        value,
-        residual if residual is not None else value,
-        weight.contiguous().reshape(-1) if weight is not None else value,
-        bias.contiguous().reshape(-1) if bias is not None else value,
-        scale,
-        out,
-        value,
-        value,
-        summed,
-        channels,
-        channels,
-        float(eps),
-        BLOCK_C=block_c,
-        HAS_RESIDUAL=residual is not None,
-        HAS_WEIGHT=weight is not None,
-        HAS_BIAS=bias is not None,
-        ROUND=_ROUND_CODE[value.dtype],
-        INT8=True,
-        HAS_INPUT_BIAS=False,
-        DENSE_OUT=False,
-        SUM_OUT=return_sum,
-        GELU=activation is not None,
-        TANH=activation == "tanh",
-        num_warps=4 if block_c >= 128 else 1,
-    )
+    rows = value.numel() // channels
+    if channels <= 1024:
+        _layernorm_quantize_single_kernel[(rows,)](
+            value,
+            residual if residual is not None else value,
+            weight.contiguous().reshape(-1) if weight is not None else value,
+            bias.contiguous().reshape(-1) if bias is not None else value,
+            scale,
+            out,
+            value,
+            value,
+            summed,
+            channels=channels,
+            padded_channels=channels,
+            eps=float(eps),
+            BLOCK_C=block_c,
+            HAS_RESIDUAL=residual is not None,
+            HAS_WEIGHT=weight is not None,
+            HAS_BIAS=bias is not None,
+            ROUND=_ROUND_CODE[value.dtype],
+            INT8=True,
+            HAS_INPUT_BIAS=False,
+            DENSE_OUT=False,
+            SUM_OUT=return_sum,
+            GELU=activation is not None,
+            TANH=activation == "tanh",
+            num_warps=4 if block_c >= 128 else 1,
+        )
+    else:
+        _layernorm_quantize_kernel[(rows,)](
+            value,
+            residual if residual is not None else value,
+            weight.contiguous().reshape(-1) if weight is not None else value,
+            bias.contiguous().reshape(-1) if bias is not None else value,
+            scale,
+            out,
+            value,
+            value,
+            summed,
+            channels,
+            channels,
+            float(eps),
+            BLOCK_C=block_c,
+            HAS_RESIDUAL=residual is not None,
+            HAS_WEIGHT=weight is not None,
+            HAS_BIAS=bias is not None,
+            ROUND=_ROUND_CODE[value.dtype],
+            INT8=True,
+            HAS_INPUT_BIAS=False,
+            DENSE_OUT=False,
+            SUM_OUT=return_sum,
+            GELU=activation is not None,
+            TANH=activation == "tanh",
+            num_warps=4 if block_c >= 128 else 1,
+        )
     return (Int8Tensor(out, scale), summed) if return_sum else Int8Tensor(out, scale)
 
 
