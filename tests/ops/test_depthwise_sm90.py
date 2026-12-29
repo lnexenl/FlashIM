@@ -1,6 +1,6 @@
 """Hopper (sm_90) CUDA C++ depthwise 5x5 kernels (``backends/cuda/csrc/depthwise_sm90.cu``):
 ``depthwise5x5_relu`` (BF16), ``depthwise5x5_relu_mxfp8`` (dynamic MXFP8 producer),
-``depthwise5x5_relu_pointwise_mxfp8`` (fused E4M3 Two-Stage CTA for C in {128, 192, 512}),
+``depthwise5x5_relu_pointwise_mxfp8`` (fused E4M3 Two-Stage CTA for C in {128, 192}; C=512 uses composite),
 and ``depthwise5x5_relu_pointwise_int8`` (fused INT8 Two-Stage CTA for C in {128, 192}).
 """
 
@@ -103,11 +103,9 @@ def test_depthwise5x5_relu_mxfp8_sm90(shape):
     "shape",
     [
         (2, 128, 400, 400),
-        (2, 512, 200, 200),
         (2, 192, 216, 216),
         (1, 128, 37, 53),
         (1, 192, 33, 19),
-        (1, 512, 37, 53),
         (1, 128, 1, 1),
     ],
 )
@@ -119,6 +117,14 @@ def test_depthwise5x5_relu_pointwise_mxfp8_sm90(shape):
     assert got.shape == ref.shape and got.is_contiguous(memory_format=torch.channels_last)
     err = (got.float() - ref.float()).abs()
     assert (err > ref.float().abs() * 2**-6 + 1e-4).float().mean() < 1e-3
+
+
+def test_depthwise5x5_relu_pointwise_mxfp8_c512_uses_composite():
+    # At C=512, composite (CUDA producer + W1 mxfp8_scaled_mm triton_bf16_sm90) beats fused by 1.46-1.50x on H800.
+    args = _mxfp8_block_inputs(2, 512, 200, 200)
+    explain = ops.depthwise5x5_relu_pointwise_mxfp8.explain(*args)
+    assert explain["reference"] == "selected"
+    assert explain["cuda"] != "selected"
 
 
 @pytest.mark.parametrize(
