@@ -84,7 +84,7 @@ def test_stem_fusions_are_bit_identical_on_cuda():
     ops.reset_call_counts()
     feats, sizes = _maps(vgg, x)
     counts = ops.call_counts()
-    assert counts["int8_conv2d_maxpool"] == {"triton": 3} and counts["bias_relu_quantize_int8"] == {"triton": 1}
+    assert counts["int8_conv2d_maxpool"] in ({"triton": 3}, {"triton_sm90": 3}) and counts["bias_relu_quantize_int8"] == {"triton": 1}
     assert sizes == want_sizes and all(torch.equal(a, b) for a, b in zip(feats, want))
 
 
