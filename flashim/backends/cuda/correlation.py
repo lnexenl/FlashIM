@@ -35,6 +35,11 @@ def _library() -> ctypes.CDLL | None:
         library.launch_build_bvh.restype = ctypes.c_int
         library.launch_query_bvh.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int] * 4 + [ctypes.c_void_p]
         library.launch_query_bvh.restype = ctypes.c_int
+        library.launch_reciprocal_bvh.argtypes = (
+            [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int] * 2
+            + [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+        )
+        library.launch_reciprocal_bvh.restype = ctypes.c_int
         library._flashim_ready = True
     return library
 
@@ -95,24 +100,18 @@ def _reciprocal_nn_3d_cuda(pts1: Tensor, pts2: Tensor) -> tuple[Tensor, Tensor]:
 
     lib = _library()
     stream = torch.cuda.current_stream(device).cuda_stream
-    nn1_in_2 = torch.empty(n1, dtype=torch.int64, device=device)
-    nn2_in_1 = torch.empty(n2, dtype=torch.int64, device=device)
-    code = lib.launch_query_bvh(
-        packed1.data_ptr(), packed2.data_ptr(), nodes2.data_ptr(), nn1_in_2.data_ptr(),
-        n1, n2, leaves2, p2, stream,
+    cand2 = torch.empty(n2, dtype=torch.int64, device=device)
+    match1_for_2 = torch.empty(n2, dtype=torch.int64, device=device)
+    code = lib.launch_reciprocal_bvh(
+        packed1.data_ptr(), nodes1.data_ptr(), n1, leaves1, p1,
+        packed2.data_ptr(), nodes2.data_ptr(), n2, leaves2, p2,
+        cand2.data_ptr(), match1_for_2.data_ptr(), stream,
     )
     if code != 0:
-        raise RuntimeError(f"launch_query_bvh (1->2) failed (CUDA error {code})")
-    code = lib.launch_query_bvh(
-        packed2.data_ptr(), packed1.data_ptr(), nodes1.data_ptr(), nn2_in_1.data_ptr(),
-        n2, n1, leaves1, p1, stream,
-    )
-    if code != 0:
-        raise RuntimeError(f"launch_query_bvh (2->1) failed (CUDA error {code})")
+        raise RuntimeError(f"launch_reciprocal_bvh failed (CUDA error {code})")
 
-    idx2 = torch.arange(n2, device=device, dtype=torch.int64)
-    reciprocal = nn1_in_2[nn2_in_1] == idx2
-    return nn2_in_1[reciprocal], idx2[reciprocal]
+    idx2 = (match1_for_2 >= 0).nonzero(as_tuple=True)[0]
+    return match1_for_2[idx2], idx2
 
 
 @_reciprocal_nn_3d_cuda.register_fake
@@ -143,3 +142,9 @@ def _eligible(pts1: Tensor, pts2: Tensor, block_size: int = 4096) -> bool:
 def _reciprocal_nn_cuda_impl(pts1: Tensor, pts2: Tensor, block_size: int = 4096) -> tuple[Tensor, Tensor]:
     del block_size
     return _reciprocal_nn_3d_cuda(pts1, pts2)
+
+
+# Register companion CUDA C++ kernels for local_corr, dual_softmax_mutual, and kde_density.
+from flashim.backends.cuda import correlation_sm90 as _correlation_sm90  # noqa: F401
+from flashim.backends.cuda import density_sm90 as _density_sm90  # noqa: F401
+from flashim.backends.cuda import matching_sm90 as _matching_sm90  # noqa: F401

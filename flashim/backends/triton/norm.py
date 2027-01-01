@@ -139,7 +139,9 @@ def _in_tile_stats_kernel(
     x_ptr, sum_ptr, sq_ptr, C, S,
     BLOCK_P: tl.constexpr, BLOCK_C: tl.constexpr, IN_NHWC: tl.constexpr, G: tl.constexpr,
 ):
-    """Program ``(g, b)`` writes the per-channel ``(sum, sumsq)`` of pixel chunk ``g``."""
+    """Program ``(g, b)`` writes the per-channel ``(sum, sumsq)`` of pixel chunk ``g``.
+
+    Accumulates in 2D FP32 registers and reduces once after the loop to avoid per-iteration block reductions."""
     g = tl.program_id(0)
     b = tl.program_id(1)
     chunk = tl.cdiv(S, G)
@@ -147,22 +149,31 @@ def _in_tile_stats_kernel(
     end = tl.minimum(start + chunk, S)
     cs = tl.arange(0, BLOCK_C)
     c_mask = cs < C
-    acc = tl.zeros((BLOCK_C,), dtype=tl.float32)
-    acc_sq = tl.zeros((BLOCK_C,), dtype=tl.float32)
 
-    for off in range(start, end, BLOCK_P):
-        ps = off + tl.arange(0, BLOCK_P)
-        p_mask = ps < end
-        if IN_NHWC:  # tile ``[BLOCK_P, BLOCK_C]``: channels are contiguous
+    if IN_NHWC:  # tile ``[BLOCK_P, BLOCK_C]``: channels are contiguous
+        acc2d = tl.zeros((BLOCK_P, BLOCK_C), dtype=tl.float32)
+        acc_sq2d = tl.zeros((BLOCK_P, BLOCK_C), dtype=tl.float32)
+        for off in range(start, end, BLOCK_P):
+            ps = off + tl.arange(0, BLOCK_P)
+            p_mask = ps < end
             val = tl.load(x_ptr + (b.to(tl.int64) * S + ps[:, None].to(tl.int64)) * C + cs[None, :],
                           mask=p_mask[:, None] & c_mask[None, :], other=0.0).to(tl.float32)
-            acc += tl.sum(val, axis=0)
-            acc_sq += tl.sum(val * val, axis=0)
-        else:  # tile ``[BLOCK_C, BLOCK_P]``: pixels are contiguous
+            acc2d += val
+            acc_sq2d += val * val
+        acc = tl.sum(acc2d, axis=0)
+        acc_sq = tl.sum(acc_sq2d, axis=0)
+    else:  # tile ``[BLOCK_C, BLOCK_P]``: pixels are contiguous
+        acc2d = tl.zeros((BLOCK_C, BLOCK_P), dtype=tl.float32)
+        acc_sq2d = tl.zeros((BLOCK_C, BLOCK_P), dtype=tl.float32)
+        for off in range(start, end, BLOCK_P):
+            ps = off + tl.arange(0, BLOCK_P)
+            p_mask = ps < end
             val = tl.load(x_ptr + (b.to(tl.int64) * C + cs[:, None].to(tl.int64)) * S + ps[None, :],
                           mask=c_mask[:, None] & p_mask[None, :], other=0.0).to(tl.float32)
-            acc += tl.sum(val, axis=1)
-            acc_sq += tl.sum(val * val, axis=1)
+            acc2d += val
+            acc_sq2d += val * val
+        acc = tl.sum(acc2d, axis=1)
+        acc_sq = tl.sum(acc_sq2d, axis=1)
 
     slot = (b * G + g) * C + cs
     tl.store(sum_ptr + slot, acc, mask=c_mask)
@@ -170,24 +181,39 @@ def _in_tile_stats_kernel(
 
 
 @triton.jit
-def _in_tile_apply_kernel(
-    x_ptr, w_ptr, sum_ptr, sq_ptr, out_ptr, C, S, eps,
-    G: tl.constexpr, BLOCK_P: tl.constexpr, BLOCK_C: tl.constexpr,
-    IN_NHWC: tl.constexpr, OUT_NHWC: tl.constexpr,
+def _in_tile_reduce_kernel(
+    sum_ptr, sq_ptr, mean_ptr, inv_std_ptr, C, S, eps,
+    G: tl.constexpr, BLOCK_C: tl.constexpr,
 ):
-    """Normalizes + PReLU one pixel tile after block-reducing the ``G`` stat partials of every channel."""
-    pid_p = tl.program_id(0)
-    b = tl.program_id(1)
+    """Reduces ``G`` per-chunk stat partials once per batch element into ``(mean, inv_std)``."""
+    b = tl.program_id(0)
     cs = tl.arange(0, BLOCK_C)
     c_mask = cs < C
     gs = tl.arange(0, G)
-
     slots = (b * G + gs[:, None]) * C + cs[None, :]
     n = tl.maximum(S.to(tl.float32), 1.0)
     mean = tl.sum(tl.load(sum_ptr + slots, mask=c_mask[None, :], other=0.0), axis=0) / n
     var = tl.sum(tl.load(sq_ptr + slots, mask=c_mask[None, :], other=0.0), axis=0) / n - mean * mean
     # Inductor passes Python float scalars as fp64; cast to fp32 so sqrt_rn/div_rn stay fp32 under torch.compile.
     inv_std = tl.math.div_rn(1.0, tl.math.sqrt_rn(tl.maximum(var, 0.0) + tl.cast(eps, tl.float32)))
+    tl.store(mean_ptr + b * C + cs, mean, mask=c_mask)
+    tl.store(inv_std_ptr + b * C + cs, inv_std, mask=c_mask)
+
+
+@triton.jit
+def _in_tile_apply_kernel(
+    x_ptr, w_ptr, mean_ptr, inv_std_ptr, out_ptr, C, S,
+    BLOCK_P: tl.constexpr, BLOCK_C: tl.constexpr,
+    IN_NHWC: tl.constexpr, OUT_NHWC: tl.constexpr,
+):
+    """Normalizes + PReLU one pixel tile using the pre-reduced per-channel ``(mean, inv_std)``."""
+    pid_p = tl.program_id(0)
+    b = tl.program_id(1)
+    cs = tl.arange(0, BLOCK_C)
+    c_mask = cs < C
+
+    mean = tl.load(mean_ptr + b * C + cs, mask=c_mask, other=0.0)
+    inv_std = tl.load(inv_std_ptr + b * C + cs, mask=c_mask, other=0.0)
     w = tl.load(w_ptr + cs, mask=c_mask, other=0.0).to(tl.float32)
 
     ps = pid_p * BLOCK_P + tl.arange(0, BLOCK_P)
@@ -246,19 +272,33 @@ def _instance_norm_prelu_triton(
     # off for NHWC output and for long NHWC planes, while a short NCHW plane stays cheapest in one program and
     # long NCHW planes in the split below.
     if c <= 256 and (out_nhwc != is_nhwc or (s > _IN_ROW_MAX and (out_nhwc or is_nhwc))):
-        block_c = triton.next_power_of_2(c)
-        block_p_stats = 64 if block_c <= 64 else 32
-        g = triton.next_power_of_2(min(triton.cdiv(s, block_p_stats), 64))  # partials merged by every tile
+        # Measured on H800 (sm_90): 2D register accumulation + separate reduce + G=256 (512 for narrow C<=32)
+        # gives 3.3-7.3x over G=64 with per-iteration tl.sum (1405 -> 216 us on 1x80x896x1200 NHWC).
+        block_c = max(16, triton.next_power_of_2(c))
+        if block_c <= 32 and s >= 512 * 128:
+            block_p_stats, block_p_out, g_max = 128, 128, 512
+        elif block_c <= 128:
+            block_p_stats, block_p_out, g_max = 64, 64, 256
+        else:
+            block_p_stats, block_p_out, g_max = 32, 32, 256
+        if not out_nhwc and is_nhwc and block_p_out > 64:
+            block_p_out = 64
+        g = triton.next_power_of_2(min(triton.cdiv(s, block_p_stats), g_max))
+        nw = 8 if block_p_stats * block_c >= 4096 else 4
         psum = torch.empty(b, g, c, device=x.device, dtype=torch.float32)
         psq = torch.empty(b, g, c, device=x.device, dtype=torch.float32)
+        mean = torch.empty(b, c, device=x.device, dtype=torch.float32)
+        inv_std = torch.empty(b, c, device=x.device, dtype=torch.float32)
         _in_tile_stats_kernel[(g, b)](
             x, psum, psq, c, s,
-            BLOCK_P=block_p_stats, BLOCK_C=block_c, IN_NHWC=is_nhwc, G=g, num_warps=4,
+            BLOCK_P=block_p_stats, BLOCK_C=block_c, IN_NHWC=is_nhwc, G=g, num_warps=nw,
         )
-        block_p_out = 32 if not out_nhwc else (64 if block_c <= 64 else 32)
+        _in_tile_reduce_kernel[(b,)](
+            psum, psq, mean, inv_std, c, s, eps, G=g, BLOCK_C=block_c, num_warps=4,
+        )
         _in_tile_apply_kernel[(triton.cdiv(s, block_p_out), b)](
-            x, w_contig, psum, psq, out, c, s, eps,
-            G=g, BLOCK_P=block_p_out, BLOCK_C=block_c, IN_NHWC=is_nhwc, OUT_NHWC=out_nhwc, num_warps=4,
+            x, w_contig, mean, inv_std, out, c, s,
+            BLOCK_P=block_p_out, BLOCK_C=block_c, IN_NHWC=is_nhwc, OUT_NHWC=out_nhwc, num_warps=nw,
         )
         return out
 

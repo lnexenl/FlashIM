@@ -2,7 +2,9 @@
 
 Public presets (what ``flashim.load("romav2", preset)`` is documented to take):
 
-- ``bf16``    : no quantization; fused RoPE kernel (moves at most one BF16 ulp).
+- ``bf16``    : no quantization; pure-BF16 FlashIM refiner and matcher fusion (BN-folded channels-last refiners and
+  VGG fine features, folded LayerScale, fused BF16 stride-4/2/1 conv blocks, fused refiner input and output heads,
+  batched directions and matcher, and fused RoPE kernel). Not RoMaV2-exact (reduction order / rounding points).
 - ``int8``    : static INT8 (per-channel weights, per-tensor percentile-calibrated activations, INT32
   accumulation) for every DINOv3 and matcher-ViT linear, the DPT head's four 1x1 input projections and the
   pointwise conv of the stride-4 / stride-2 refiner blocks, plus FlashIM refiner kernels: fused BF16 stride-1
@@ -115,7 +117,21 @@ class Preset:
 
 
 PRESETS: dict[str, Preset] = {
-    "bf16": Preset("bf16", None, fused_rope=True, description="BF16 reference"),
+    "bf16": Preset(
+        "bf16",
+        None,
+        fold_refiners=True,
+        fold_fine_features=True,
+        fused_rope=True,
+        fold_layer_scale=True,
+        fused_bf16_refiners=(4, 2, 1),
+        fused_refiner_io=True,
+        batched_directions=True,
+        batched_matcher=True,
+        description="BF16 with pure-BF16 FlashIM refiner/matcher fusion (BN-folded refiners and fine features, "
+        "folded LayerScale, fused BF16 stride-4/2/1 blocks, fused refiner input/heads, batched directions/matcher, "
+        "fused RoPE); not RoMaV2-exact",
+    ),
     "int8": Preset(
         "int8",
         QuantConfig(

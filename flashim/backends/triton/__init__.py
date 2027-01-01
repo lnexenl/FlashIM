@@ -6,3 +6,5 @@ if manifest := os.environ.get("FLASHIM_RECORD_TRITON"):
     from ._record import install
 
     install(manifest)
+
+from . import gemm_mxfp8_sm90 as _gemm_mxfp8_sm90  # noqa: F401

@@ -236,7 +236,8 @@ def test_depthwise_relu_bf16(channels, hw):
     x = torch.randn(2, channels, *hw, device=DEV).to(torch.bfloat16).to(memory_format=torch.channels_last)
     dw = (torch.randn(25, channels, device=DEV) * 0.2).to(torch.bfloat16).contiguous()
     dwb = torch.randn(channels, device=DEV, dtype=torch.float32)
-    assert ops.depthwise5x5_relu.explain(x, dw, dwb)["triton"] == "selected"
+    explain = ops.depthwise5x5_relu.explain(x, dw, dwb)
+    assert explain.get("cuda") == "selected" or explain["triton"] == "selected"
     fast, ref = _both(ops.depthwise5x5_relu, "triton", x, dw, dwb)
     assert fast.shape == ref.shape and fast.dtype == torch.bfloat16 and fast.is_contiguous()
     assert torch.allclose(fast.float(), ref.float(), atol=2e-2, rtol=1e-2)

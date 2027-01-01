@@ -22,6 +22,7 @@ from torch import Tensor
 from triton.language.extra import libdevice
 
 from flashim import ops
+from flashim.backends.cuda.conv_sm90 import dequant_w_mxfp8_bf16, dequant_x_mxfp8_bf16
 from flashim.backends.triton.quantize import to_e4m3
 from flashim.ops._registry import DeviceSpec
 from flashim.ops.conv import (
@@ -938,6 +939,301 @@ ops.int8_conv2d_maxpool.register(
 )(_int8_conv2d_maxpool_triton)
 
 
+# -- Hopper (sm_90) fused INT8 conv2d (pipelined flat runtime loop + wgmma tiles) ----------------------
+
+_INT8_CONV2D_SM90_CONFIGS = [
+    triton.Config({"BLOCK_M": bm, "BLOCK_N": bn, "BLOCK_K": bk}, num_warps=nw, num_stages=ns)
+    for bm, bn, bk, nw, ns in [
+        (64, 64, 32, 4, 3),
+        (64, 64, 64, 4, 4),
+        (64, 128, 64, 4, 4),
+        (128, 64, 64, 4, 4),
+        (128, 64, 128, 4, 4),
+        (128, 128, 64, 4, 4),
+        (128, 128, 128, 8, 3),
+        (128, 256, 64, 8, 3),
+    ]
+]
+
+
+def _int8_conv2d_sm90_prune(configs, named_args, **kwargs):
+    """Keep the Hopper autotune space tight (2-7 configs per shape): ``BLOCK_M >= 64`` for ``wgmma``,
+    ``BLOCK_N`` capped to ``next_pow2(COUT)`` (min 64) so small-channel convs don't waste warpgroup width,
+    and ``BLOCK_K`` matched to ``CIN``."""
+    cin, cout = kwargs["CIN"], kwargs["COUT"]
+    allowed_k = (32,) if cin <= 32 else ((64,) if cin <= 64 else (64, 128))
+    max_n = 64 if cout <= 64 else (128 if cout <= 128 else 256)
+    return [c for c in configs if c.kwargs["BLOCK_K"] in allowed_k and c.kwargs["BLOCK_N"] <= max_n]
+
+
+@triton.autotune(
+    configs=_INT8_CONV2D_SM90_CONFIGS, key=["ROWS_BUCKET", "COUT", "CIN", "TAPS", "POOL"],
+    prune_configs_by={"early_config_prune": _int8_conv2d_sm90_prune}, cache_results=_CACHE_AUTOTUNE,
+)
+@triton.jit(do_not_specialize=_SIZE_ARGS)
+def _int8_conv2d_sm90_kernel(
+    x_ptr, w_ptr, bias_ptr, out_ptr, out_scale_ptr, pool_ptr,
+    a_scale_ptr, w_scale_ptr,
+    B, H, W, HO, WO, rows, ROWS_BUCKET,
+    res_ptr, res_channels, rs_b, rs_h, rs_w, rs_c, res_scale_ptr,
+    CIN: tl.constexpr, COUT: tl.constexpr, TAPS: tl.constexpr,
+    KH: tl.constexpr, KW: tl.constexpr, SH: tl.constexpr, SW: tl.constexpr,
+    PH: tl.constexpr, PW: tl.constexpr, DH: tl.constexpr, DW: tl.constexpr,
+    HAS_BIAS: tl.constexpr, RELU: tl.constexpr, HAS_RESIDUAL: tl.constexpr, HAS_RES_SCALE: tl.constexpr,
+    QUANT_OUT: tl.constexpr, POOL: tl.constexpr,
+    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
+):
+    """Hopper (sm_90) implicit-GEMM INT8 ``nn.Conv2d``: single flat runtime loop over ``(tap, k_chunk)``
+    with contiguous ``[BLOCK_N, BLOCK_K]`` weight loads + ``tl.trans``, ``GROUP_M = 8`` L2 swizzling, and
+    ``wgmma`` tiles (``BLOCK_M >= 64``). Replacing ``_int8_conv2d_kernel``'s 3 nested ``tl.static_range``
+    loops enables Triton software pipelining (reaching 700-946 TOPS on H800, 1.13-1.35x faster, bit-identical)
+    and cuts cold compile/autotune time from 44-157 s to 1-4 s per shape."""
+    pid = tl.program_id(0)
+    num_pid_n = tl.cdiv(COUT, BLOCK_N)
+
+    if POOL:
+        pid_m = pid // num_pid_n
+        pid_n = pid % num_pid_n
+        SEG: tl.constexpr = BLOCK_M // 2
+        segs = tl.cdiv(WO, SEG)
+        pb = pid_m // ((HO // 2) * segs)
+        b = pb + tl.zeros((BLOCK_M,), dtype=tl.int32)
+        py = (pid_m // segs) % (HO // 2)
+        seg = pid_m % segs
+        m = tl.arange(0, BLOCK_M)
+        oh = 2 * py + m // SEG
+        ow = seg * SEG + m % SEG
+        mask_m = (ow < WO) & (b < B)
+        offs_m = (b * HO + oh) * WO + ow
+    else:
+        GROUP_M: tl.constexpr = 8
+        num_pid_m = tl.cdiv(rows, BLOCK_M)
+        num_pid_in_group = GROUP_M * num_pid_n
+        group_id = pid // num_pid_in_group
+        first_pid_m = group_id * GROUP_M
+        group_size_m = min(num_pid_m - first_pid_m, GROUP_M)
+        pid_m = first_pid_m + (pid % group_size_m)
+        pid_n = (pid % num_pid_in_group) // group_size_m
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        mask_m = offs_m < rows
+        b = offs_m // (HO * WO)
+        rem = offs_m - b * (HO * WO)
+        oh = rem // WO
+        ow = rem - oh * WO
+
+    oh_sh = oh * SH - PH
+    ow_sw = ow * SW - PW
+    b_h = b * H
+
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    mask_n = offs_n < COUT
+    offs_k = tl.arange(0, BLOCK_K)
+    w_row_base = offs_n[:, None].to(tl.int64) * (TAPS * CIN)
+    K_CHUNKS: tl.constexpr = (CIN + BLOCK_K - 1) // BLOCK_K
+    EVEN_K: tl.constexpr = CIN % BLOCK_K == 0
+    IS_1X1: tl.constexpr = KH == 1 and KW == 1 and SH == 1 and SW == 1 and PH == 0 and PW == 0 and not POOL
+
+    accumulator = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.int32)
+    for kb in range(TAPS * K_CHUNKS):
+        tap = kb // K_CHUNKS
+        kc = kb - tap * K_CHUNKS
+        k0 = kc * BLOCK_K
+        offs_c = k0 + offs_k
+        if IS_1X1:
+            row_ok = mask_m
+            pixel = offs_m.to(tl.int64) * CIN
+        else:
+            ky = tap // KW
+            kx = tap - ky * KW
+            ih = oh_sh + ky * DH
+            iw = ow_sw + kx * DW
+            row_ok = mask_m & (ih >= 0) & (ih < H) & (iw >= 0) & (iw < W)
+            pixel = ((b_h + ih) * W + iw).to(tl.int64) * CIN
+        if EVEN_K:
+            a = tl.load(x_ptr + pixel[:, None] + offs_c[None, :], mask=row_ok[:, None], other=0)
+            wt = tl.load(w_ptr + w_row_base + tap * CIN + offs_c[None, :], mask=mask_n[:, None], other=0)
+        else:
+            c_ok = offs_c < CIN
+            a = tl.load(x_ptr + pixel[:, None] + offs_c[None, :], mask=row_ok[:, None] & c_ok[None, :], other=0)
+            wt = tl.load(w_ptr + w_row_base + tap * CIN + offs_c[None, :], mask=mask_n[:, None] & c_ok[None, :], other=0)
+        accumulator = tl.dot(a, tl.trans(wt), accumulator, out_dtype=tl.int32)
+
+    scale = tl.load(a_scale_ptr) * tl.load(w_scale_ptr + offs_n, mask=mask_n, other=0.0)
+    if HAS_BIAS:
+        bias = tl.load(bias_ptr + offs_n, mask=mask_n, other=0.0).to(tl.float32)
+        out = tl.fma(accumulator.to(tl.float32), scale[None, :], bias[None, :])
+    else:
+        out = accumulator.to(tl.float32) * scale[None, :]
+    if HAS_RESIDUAL:
+        res_ptrs = (res_ptr + b[:, None].to(tl.int64) * rs_b + oh[:, None].to(tl.int64) * rs_h
+                    + ow[:, None].to(tl.int64) * rs_w + offs_n[None, :].to(tl.int64) * rs_c)
+        res_ok = mask_m[:, None] & (offs_n < res_channels)[None, :]
+        res_val = tl.load(res_ptrs, mask=res_ok, other=0.0).to(tl.float32)
+        if HAS_RES_SCALE:
+            res_val = res_val * tl.load(res_scale_ptr + offs_n, mask=offs_n < res_channels, other=0.0).to(tl.float32)[None, :]
+        out += res_val
+    if RELU:
+        out = tl.maximum(out, 0.0)
+    out_ptrs = out_ptr + offs_m[:, None].to(tl.int64) * COUT + offs_n[None, :]
+    if QUANT_OUT:
+        scaled = libdevice.rint(out.to(tl.bfloat16).to(tl.float32) * (1.0 / tl.load(out_scale_ptr)))
+        quantized = tl.maximum(tl.minimum(scaled, 127.0), -127.0).to(tl.int8)
+        tl.store(out_ptrs, quantized, mask=mask_m[:, None] & mask_n[None, :])
+    else:
+        tl.store(out_ptrs, out.to(tl.bfloat16), mask=mask_m[:, None] & mask_n[None, :])
+    if POOL:
+        pooled = tl.max(tl.reshape(out.to(tl.bfloat16).to(tl.float32), (2, SEG // 2, 2, BLOCK_N)), axis=2)
+        pooled = tl.max(pooled, axis=0)
+        qx = seg * (SEG // 2) + tl.arange(0, SEG // 2)
+        scaled = libdevice.rint(pooled * (1.0 / tl.load(out_scale_ptr)))
+        pooled_ptrs = pool_ptr + ((pb * (HO // 2) + py) * (WO // 2) + qx).to(tl.int64)[:, None] * COUT + offs_n[None, :]
+        tl.store(pooled_ptrs, tl.maximum(tl.minimum(scaled, 127.0), -127.0).to(tl.int8),
+                 mask=(qx < WO // 2)[:, None] & mask_n[None, :])
+
+
+def _pad_int8_cin(x: Tensor, weight: Tensor, taps: int) -> tuple[Tensor, Tensor, int]:
+    """Pad unaligned large ``Cin`` (e.g. LoFTR's 196 -> 256) to a 64-byte multiple so ``cp.async`` stays
+    16-byte aligned and ``EVEN_K`` eliminates inner-loop channel masks (bit-identical: padded zeros add 0)."""
+    cin = x.shape[-1]
+    if cin >= 64 and cin % 16 != 0:
+        cin_pad = ((cin + 63) // 64) * 64
+        pad = cin_pad - cin
+        x = torch.nn.functional.pad(x, (0, pad))
+        weight = torch.nn.functional.pad(weight.view(weight.shape[0], taps, cin), (0, pad)).reshape(weight.shape[0], -1)
+        return x, weight, cin_pad
+    return x, weight, cin
+
+
+@torch.library.custom_op("flashim::int8_conv2d_triton_sm90", mutates_args=())
+def _int8_conv2d_sm90_op(
+    x: Tensor, weight: Tensor, a_scale: Tensor, w_scale: Tensor, bias: Tensor | None,
+    kh: int, kw: int, sh: int, sw: int, ph: int, pw: int, dh: int, dw: int,
+    relu: bool, residual: Tensor | None, residual_scale: Tensor | None, out_scale: Tensor | None,
+) -> Tensor:
+    b, h, w, _ = x.shape
+    cout = weight.shape[0]
+    taps = kh * kw
+    x, weight, cin = _pad_int8_cin(x, weight, taps)
+    ho = (h + 2 * ph - dh * (kh - 1) - 1) // sh + 1
+    wo = (w + 2 * pw - dw * (kw - 1) - 1) // sw + 1
+    quantize = out_scale is not None
+    out = torch.empty(b, ho, wo, cout, device=x.device, dtype=torch.int8 if quantize else torch.bfloat16)
+    rows = b * ho * wo
+    grid = lambda meta: (triton.cdiv(rows, meta["BLOCK_M"]) * triton.cdiv(cout, meta["BLOCK_N"]),)
+    _int8_conv2d_sm90_kernel[grid](
+        x, weight, bias, out, out_scale if quantize else a_scale, out, a_scale, w_scale,
+        b, h, w, ho, wo, rows, triton.next_power_of_2(rows), *_residual_args(residual, out),
+        out if residual_scale is None else residual_scale,
+        CIN=cin, COUT=cout, TAPS=taps, KH=kh, KW=kw, SH=sh, SW=sw, PH=ph, PW=pw, DH=dh, DW=dw,
+        HAS_BIAS=bias is not None, RELU=relu, HAS_RESIDUAL=residual is not None,
+        HAS_RES_SCALE=residual_scale is not None, QUANT_OUT=quantize, POOL=False,
+    )
+    return out
+
+
+@_int8_conv2d_sm90_op.register_fake
+def _(
+    x: Tensor, weight: Tensor, a_scale: Tensor, w_scale: Tensor, bias: Tensor | None,
+    kh: int, kw: int, sh: int, sw: int, ph: int, pw: int, dh: int, dw: int,
+    relu: bool, residual: Tensor | None, residual_scale: Tensor | None, out_scale: Tensor | None,
+) -> Tensor:
+    b, h, w, _ = x.shape
+    cout = weight.shape[0]
+    ho = (h + 2 * ph - dh * (kh - 1) - 1) // sh + 1
+    wo = (w + 2 * pw - dw * (kw - 1) - 1) // sw + 1
+    return x.new_empty((b, ho, wo, cout), dtype=torch.int8 if out_scale is not None else torch.bfloat16)
+
+
+def _int8_conv2d_triton_sm90(
+    x, weight, a_scale, w_scale, bias, kh, kw, sh, sw, ph, pw, dh, dw, *, relu=False, residual=None,
+    residual_scale=None, out_scale=None,
+) -> Tensor:
+    return _int8_conv2d_sm90_op(
+        x, weight, a_scale, w_scale, bias, kh, kw, sh, sw, ph, pw, dh, dw, relu, residual, residual_scale, out_scale
+    )
+
+
+@torch.library.custom_op("flashim::int8_conv2d_maxpool_triton_sm90", mutates_args=())
+def _int8_conv2d_maxpool_sm90_op(
+    x: Tensor, weight: Tensor, a_scale: Tensor, w_scale: Tensor, bias: Tensor | None,
+    kh: int, kw: int, sh: int, sw: int, ph: int, pw: int, dh: int, dw: int,
+    relu: bool, out_scale: Tensor,
+) -> tuple[Tensor, Tensor]:
+    b, h, w, _ = x.shape
+    cout = weight.shape[0]
+    taps = kh * kw
+    x, weight, cin = _pad_int8_cin(x, weight, taps)
+    ho = (h + 2 * ph - dh * (kh - 1) - 1) // sh + 1
+    wo = (w + 2 * pw - dw * (kw - 1) - 1) // sw + 1
+    out = torch.empty(b, ho, wo, cout, device=x.device, dtype=torch.bfloat16)
+    pooled = torch.empty(b, ho // 2, wo // 2, cout, device=x.device, dtype=torch.int8)
+    rows = b * ho * wo
+    grid = lambda meta: (b * (ho // 2) * triton.cdiv(wo, meta["BLOCK_M"] // 2) * triton.cdiv(cout, meta["BLOCK_N"]),)
+    _int8_conv2d_sm90_kernel[grid](
+        x, weight, bias, out, out_scale, pooled, a_scale, w_scale,
+        b, h, w, ho, wo, rows, triton.next_power_of_2(rows), *_residual_args(None, out), out,
+        CIN=cin, COUT=cout, TAPS=taps, KH=kh, KW=kw, SH=sh, SW=sw, PH=ph, PW=pw, DH=dh, DW=dw,
+        HAS_BIAS=bias is not None, RELU=relu, HAS_RESIDUAL=False, HAS_RES_SCALE=False, QUANT_OUT=False, POOL=True,
+    )
+    return out, pooled
+
+
+@_int8_conv2d_maxpool_sm90_op.register_fake
+def _(
+    x: Tensor, weight: Tensor, a_scale: Tensor, w_scale: Tensor, bias: Tensor | None,
+    kh: int, kw: int, sh: int, sw: int, ph: int, pw: int, dh: int, dw: int,
+    relu: bool, out_scale: Tensor,
+) -> tuple[Tensor, Tensor]:
+    b, h, w, _ = x.shape
+    cout = weight.shape[0]
+    ho = (h + 2 * ph - dh * (kh - 1) - 1) // sh + 1
+    wo = (w + 2 * pw - dw * (kw - 1) - 1) // sw + 1
+    return (
+        x.new_empty((b, ho, wo, cout), dtype=torch.bfloat16),
+        x.new_empty((b, ho // 2, wo // 2, cout), dtype=torch.int8),
+    )
+
+
+def _int8_conv2d_maxpool_triton_sm90(
+    x, weight, a_scale, w_scale, bias, kh, kw, sh, sw, ph, pw, dh, dw, *, relu=False, out_scale
+) -> tuple[Tensor, Tensor]:
+    return _int8_conv2d_maxpool_sm90_op(
+        x, weight, a_scale, w_scale, bias, kh, kw, sh, sw, ph, pw, dh, dw, relu, out_scale
+    )
+
+
+def _int8_conv2d_sm90_eligible(
+    x, weight, a_scale, w_scale, bias, kh, kw, sh, sw, ph, pw, dh, dw, *, relu=False, residual=None,
+    residual_scale=None, out_scale=None,
+) -> bool:
+    if not _int8_conv2d_eligible(
+        x, weight, a_scale, w_scale, bias, kh, kw, sh, sw, ph, pw, dh, dw,
+        relu=relu, residual=residual, residual_scale=residual_scale, out_scale=out_scale,
+    ):
+        return False
+    cin = x.shape[-1]
+    if cin >= 64 and cin % 16 != 0:
+        # _pad_int8_cin pads x and weight on every call; on H800 this amortizes on 3x3+ convs with large
+        # spatial extent (LoFTR 60k rows: 1.13x win) but regresses small shapes (XoFTR 4.7k-18.9k rows: 0.68-0.79x).
+        b, h, w, _ = x.shape
+        ho = (h + 2 * ph - dh * (kh - 1) - 1) // sh + 1
+        wo = (w + 2 * pw - dw * (kw - 1) - 1) // sw + 1
+        if kh * kw == 1 or b * ho * wo < 32768:
+            return False
+    return True
+
+
+ops.int8_conv2d.register(
+    "triton_sm90", device=DeviceSpec("cuda", (9, 0), (9, 0)), requires=[Feature.TRITON, Feature.WGMMA],
+    priority=1, when=_int8_conv2d_sm90_eligible,
+)(_int8_conv2d_triton_sm90)
+
+ops.int8_conv2d_maxpool.register(
+    "triton_sm90", device=DeviceSpec("cuda", (9, 0), (9, 0)), requires=[Feature.TRITON, Feature.WGMMA],
+    priority=1, when=_int8_conv2d_maxpool_eligible,
+)(_int8_conv2d_maxpool_triton_sm90)
+
+
 # -- 3-channel first conv on tensor cores + bias / ReLU / INT8 quantize ---------------------------------
 
 
@@ -1015,12 +1311,14 @@ ops.conv2d_small_cin_quantize_int8.register(
 
 # -- fused static MXFP8 conv2d (implicit GEMM) --------------------------------------------------
 
+# (128, 128, 4, 3) is omitted: on sm_100a with Triton 3.9, tcgen05.ld.32x32b.x128 across 4 warps plus per-block
+# scale broadcasts overflows the 255-register limit (ptxas C7600) when TAPS * CIN_BLOCKS == 2; (128, 128, 8, 2) stays.
 _MXFP8_CONV2D_CONFIGS = [
     triton.Config({"BLOCK_M": bm, "BLOCK_N": bn}, num_warps=nw, num_stages=ns)
     for bm, bn, nw, ns in [
         (32, 32, 4, 3), (32, 64, 4, 3), (64, 32, 4, 3),
         (64, 64, 4, 3), (64, 64, 8, 3), (64, 128, 4, 3),
-        (128, 64, 4, 3), (128, 128, 4, 3), (128, 128, 8, 2),
+        (128, 64, 4, 3), (128, 128, 8, 2),
     ]
 ]
 
@@ -1194,6 +1492,283 @@ ops.mxfp8_conv2d.register(
     "triton", device=DeviceSpec("cuda"), requires=[Feature.TRITON, Feature.FP8_E4M3],
     when=_mxfp8_conv2d_eligible,
 )(_mxfp8_conv2d_triton)
+
+
+# -- Hopper (sm_90) fused static MXFP8 conv2d (exact BF16 dequant + BF16 wgmma) -----------------------
+
+
+@triton.jit
+def _mxfp8_dequant_w_sm90_kernel(
+    w_ptr, wexp_ptr, cexp_ptr, out_ptr,
+    N_ROWS, TAPS: tl.constexpr, CIN_BLOCKS: tl.constexpr, CIN_PAD_BLOCKS: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+):
+    """Dequantize MXFP8 weight ``[COUT, TAPS * CIN]`` with ``2**(a_exp + w_exp)`` into BF16
+    ``[COUT, TAPS * CIN_PAD]`` (zero-padding trailing 32-channel blocks when ``CIN_PAD > CIN``).
+    E4M3 (3 mantissa bits) x power-of-2 is exact in BF16 (7 mantissa bits, matching 8-bit exponent)."""
+    pid_r = tl.program_id(0)
+    pid_kb = tl.program_id(1)
+    offs_r = pid_r * BLOCK_R + tl.arange(0, BLOCK_R)
+    mask_r = offs_r < N_ROWS
+    tap = pid_kb // CIN_PAD_BLOCKS
+    kt = pid_kb - tap * CIN_PAD_BLOCKS
+    offs_c = tl.arange(0, 32)
+    out_base = offs_r[:, None].to(tl.int64) * (TAPS * CIN_PAD_BLOCKS * 32) + pid_kb * 32 + offs_c[None, :]
+    if kt < CIN_BLOCKS:
+        src_kb = tap * CIN_BLOCKS + kt
+        a_exp = tl.load(cexp_ptr + kt).to(tl.int32)
+        w_exp = tl.load(wexp_ptr + offs_r * (TAPS * CIN_BLOCKS) + src_kb, mask=mask_r, other=-127).to(tl.int32)
+        comb = a_exp + w_exp + 127
+        biased = tl.where((a_exp == -127) | (w_exp == -127) | (comb <= 0), 0, tl.minimum(comb, 254)).to(tl.uint32)
+        scale = (biased << 23).to(tl.float32, bitcast=True)
+        in_base = offs_r[:, None].to(tl.int64) * (TAPS * CIN_BLOCKS * 32) + src_kb * 32 + offs_c[None, :]
+        w_val = tl.load(w_ptr + in_base, mask=mask_r[:, None], other=0.0).to(tl.float32)
+        tl.store(out_ptr + out_base, (w_val * scale[:, None]).to(tl.bfloat16), mask=mask_r[:, None])
+    else:
+        tl.store(out_ptr + out_base, tl.zeros((BLOCK_R, 32), dtype=tl.bfloat16), mask=mask_r[:, None])
+
+
+@triton.jit
+def _mxfp8_dequant_x_sm90_kernel(
+    x_ptr, out_ptr, pixels, CIN: tl.constexpr, CIN_PAD: tl.constexpr, BLOCK_P: tl.constexpr,
+):
+    """Cast E4M3 activation ``[pixels, CIN]`` -> BF16 ``[pixels, CIN_PAD]`` (with zero-padding if ``CIN_PAD > CIN``)."""
+    pid = tl.program_id(0)
+    if CIN == CIN_PAD:
+        BLOCK: tl.constexpr = 4096
+        offs = pid.to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+        n_el = pixels.to(tl.int64) * CIN
+        mask = offs < n_el
+        val = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.bfloat16)
+        tl.store(out_ptr + offs, val, mask=mask)
+    else:
+        offs_p = pid.to(tl.int64) * BLOCK_P + tl.arange(0, BLOCK_P)
+        mask_p = offs_p < pixels
+        for c0 in tl.static_range(0, CIN_PAD, 32):
+            offs_c = c0 + tl.arange(0, 32)
+            out_ptrs = out_ptr + offs_p[:, None] * CIN_PAD + offs_c[None, :]
+            if c0 < CIN:
+                val = tl.load(x_ptr + offs_p[:, None] * CIN + offs_c[None, :], mask=mask_p[:, None], other=0.0)
+                tl.store(out_ptrs, val.to(tl.bfloat16), mask=mask_p[:, None])
+            else:
+                tl.store(out_ptrs, tl.zeros((BLOCK_P, 32), dtype=tl.bfloat16), mask=mask_p[:, None])
+
+
+_MXFP8_CONV2D_SM90_CONFIGS = [
+    triton.Config({"BLOCK_M": bm, "BLOCK_N": bn, "BLOCK_K": bk}, num_warps=nw, num_stages=ns)
+    for bm, bn, bk, nw, ns in [
+        (64, 64, 32, 4, 3),
+        (64, 128, 32, 4, 3),
+        (64, 64, 64, 4, 4),
+        (64, 128, 64, 4, 4),
+        (128, 64, 64, 4, 4),
+        (128, 128, 64, 4, 4),
+        (128, 128, 64, 8, 3),
+        (128, 256, 64, 8, 3),
+    ]
+]
+
+
+def _mxfp8_conv2d_sm90_prune(configs, named_args, **kwargs):
+    cin, cout = kwargs["CIN"], kwargs["COUT"]
+    allowed_k = (32,) if cin <= 32 else (64,)
+    max_n = 64 if cout <= 64 else (128 if cout <= 128 else 256)
+    return [c for c in configs if c.kwargs["BLOCK_K"] in allowed_k and c.kwargs["BLOCK_N"] <= max_n]
+
+
+@triton.autotune(
+    configs=_MXFP8_CONV2D_SM90_CONFIGS, key=["ROWS_BUCKET", "COUT", "CIN", "TAPS", "CAST_A"],
+    prune_configs_by={"early_config_prune": _mxfp8_conv2d_sm90_prune}, cache_results=_CACHE_AUTOTUNE,
+)
+@triton.jit(do_not_specialize=_SIZE_ARGS)
+def _mxfp8_conv2d_sm90_kernel(
+    x_ptr, w_ptr, bias_ptr, out_ptr, oexp_ptr,
+    B, H, W, HO, WO, rows, ROWS_BUCKET,
+    res_ptr, res_channels, rs_b, rs_h, rs_w, rs_c, res_scale_ptr,
+    CIN: tl.constexpr, COUT: tl.constexpr, TAPS: tl.constexpr,
+    KH: tl.constexpr, KW: tl.constexpr, SH: tl.constexpr, SW: tl.constexpr,
+    PH: tl.constexpr, PW: tl.constexpr, DH: tl.constexpr, DW: tl.constexpr,
+    HAS_BIAS: tl.constexpr, RELU: tl.constexpr, HAS_RESIDUAL: tl.constexpr, HAS_RES_SCALE: tl.constexpr,
+    QUANT_OUT: tl.constexpr, CAST_A: tl.constexpr,
+    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
+):
+    """Hopper (sm_90) implicit-GEMM static MXFP8 ``nn.Conv2d`` via exact BF16 dequantization + BF16 ``wgmma``.
+
+    Hopper has no block-scaled MMA, so per-32-block FP8 ``wgmma`` drains the pipeline and runs FP32 CUDA-core
+    rescaling every 32 K-elements (capping at ~250-290 TFLOPS on H800, and introducing 1.28% BF16 mismatch from
+    FP8 wgmma's truncated internal accumulation). Pre-scaling the tiny L2-resident weight into BF16 (exact: E4M3 x
+    power-of-2 fits BF16 with 0 rounding error) lets BF16 ``wgmma`` accumulate across all ``(tap, k_chunk)`` with
+    ``BLOCK_K = 64`` and full FP32 accumulation (1.13-1.62x faster on H800, 0.016% mismatch vs exact FP64)."""
+    pid = tl.program_id(0)
+    GROUP_M: tl.constexpr = 8
+    num_pid_m = tl.cdiv(rows, BLOCK_M)
+    num_pid_n = tl.cdiv(COUT, BLOCK_N)
+    num_pid_in_group = GROUP_M * num_pid_n
+    group_id = pid // num_pid_in_group
+    first_pid_m = group_id * GROUP_M
+    group_size_m = min(num_pid_m - first_pid_m, GROUP_M)
+    pid_m = first_pid_m + (pid % group_size_m)
+    pid_n = (pid % num_pid_in_group) // group_size_m
+
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    mask_m = offs_m < rows
+    b = offs_m // (HO * WO)
+    rem = offs_m - b * (HO * WO)
+    oh = rem // WO
+    ow = rem - oh * WO
+    oh_sh = oh * SH - PH
+    ow_sw = ow * SW - PW
+    b_h = b * H
+
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    mask_n = offs_n < COUT
+    offs_k = tl.arange(0, BLOCK_K)
+    w_row_base = offs_n[:, None].to(tl.int64) * (TAPS * CIN)
+    K_CHUNKS: tl.constexpr = (CIN + BLOCK_K - 1) // BLOCK_K
+    EVEN_K: tl.constexpr = CIN % BLOCK_K == 0
+    IS_1X1: tl.constexpr = KH == 1 and KW == 1 and SH == 1 and SW == 1 and PH == 0 and PW == 0
+
+    accumulator = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    for kb in range(TAPS * K_CHUNKS):
+        tap = kb // K_CHUNKS
+        kc = kb - tap * K_CHUNKS
+        k0 = kc * BLOCK_K
+        offs_c = k0 + offs_k
+        if IS_1X1:
+            row_ok = mask_m
+            pixel = offs_m.to(tl.int64) * CIN
+        else:
+            ky = tap // KW
+            kx = tap - ky * KW
+            ih = oh_sh + ky * DH
+            iw = ow_sw + kx * DW
+            row_ok = mask_m & (ih >= 0) & (ih < H) & (iw >= 0) & (iw < W)
+            pixel = ((b_h + ih) * W + iw).to(tl.int64) * CIN
+        if EVEN_K:
+            a = tl.load(x_ptr + pixel[:, None] + offs_c[None, :], mask=row_ok[:, None], other=0.0)
+            wt = tl.load(w_ptr + w_row_base + tap * CIN + offs_c[None, :], mask=mask_n[:, None], other=0.0)
+        else:
+            c_ok = offs_c < CIN
+            a = tl.load(x_ptr + pixel[:, None] + offs_c[None, :], mask=row_ok[:, None] & c_ok[None, :], other=0.0)
+            wt = tl.load(w_ptr + w_row_base + tap * CIN + offs_c[None, :], mask=mask_n[:, None] & c_ok[None, :], other=0.0)
+        if CAST_A:
+            a = a.to(tl.bfloat16)
+        accumulator = tl.dot(a, tl.trans(wt), accumulator, out_dtype=tl.float32)
+
+    out = accumulator
+    if HAS_BIAS:
+        out += tl.load(bias_ptr + offs_n, mask=mask_n, other=0.0).to(tl.float32)[None, :]
+    if HAS_RESIDUAL:
+        res_ptrs = (res_ptr + b[:, None].to(tl.int64) * rs_b + oh[:, None].to(tl.int64) * rs_h
+                    + ow[:, None].to(tl.int64) * rs_w + offs_n[None, :].to(tl.int64) * rs_c)
+        res_ok = mask_m[:, None] & (offs_n < res_channels)[None, :]
+        res_val = tl.load(res_ptrs, mask=res_ok, other=0.0).to(tl.float32)
+        if HAS_RES_SCALE:
+            res_val = res_val * tl.load(res_scale_ptr + offs_n, mask=offs_n < res_channels, other=0.0).to(tl.float32)[None, :]
+        out += res_val
+    if RELU:
+        out = tl.maximum(out, 0.0)
+    out_ptrs = out_ptr + offs_m[:, None].to(tl.int64) * COUT + offs_n[None, :]
+    if QUANT_OUT:
+        dense = out.to(tl.bfloat16).to(tl.float32)
+        exponent = tl.load(oexp_ptr + offs_n // 32, mask=mask_n, other=0).to(tl.float32)
+        scaled = dense * tl.exp2(-exponent)[None, :]
+        quantized = to_e4m3(tl.maximum(tl.minimum(scaled, 448.0), -448.0))
+        tl.store(out_ptrs, quantized, mask=mask_m[:, None] & mask_n[None, :])
+    else:
+        tl.store(out_ptrs, out.to(tl.bfloat16), mask=mask_m[:, None] & mask_n[None, :])
+
+
+@torch.library.custom_op("flashim::mxfp8_conv2d_triton_sm90", mutates_args=())
+def _mxfp8_conv2d_sm90_op(
+    x: Tensor, channel_exponent: Tensor, weight: Tensor, weight_exponent: Tensor, bias: Tensor | None,
+    kh: int, kw: int, sh: int, sw: int, ph: int, pw: int, dh: int, dw: int,
+    relu: bool, residual: Tensor | None, residual_scale: Tensor | None, out_exponent: Tensor | None,
+) -> Tensor:
+    b, h, w, cin = x.shape
+    cout = weight.shape[0]
+    taps = kh * kw
+    ho = (h + 2 * ph - dh * (kh - 1) - 1) // sh + 1
+    wo = (w + 2 * pw - dw * (kw - 1) - 1) // sw + 1
+    rows = b * ho * wo
+    use_bf16_x = (
+        sh == 1 and sw == 1 and cin >= 128 and taps >= 4
+        and (rows >= 100000 or (cin % 64 != 0 and rows >= 32768))
+    )
+    cin_pad = ((cin + 63) // 64) * 64 if use_bf16_x else cin
+
+    w_bf16 = torch.empty((cout, taps * cin_pad), device=x.device, dtype=torch.bfloat16)
+    cin_blocks, cin_pad_blocks = cin // 32, cin_pad // 32
+    if not dequant_w_mxfp8_bf16(weight, weight_exponent, channel_exponent, w_bf16, taps, cin_blocks, cin_pad_blocks):
+        _mxfp8_dequant_w_sm90_kernel[(triton.cdiv(cout, 32), taps * cin_pad_blocks)](
+            weight, weight_exponent, channel_exponent, w_bf16,
+            cout, TAPS=taps, CIN_BLOCKS=cin_blocks, CIN_PAD_BLOCKS=cin_pad_blocks, BLOCK_R=32, num_warps=4,
+        )
+    if use_bf16_x:
+        x_in = torch.empty((b, h, w, cin_pad), device=x.device, dtype=torch.bfloat16)
+        pixels = b * h * w
+        if not dequant_x_mxfp8_bf16(x, x_in, pixels, cin, cin_pad):
+            grid_x = (triton.cdiv(pixels * cin, 4096),) if cin == cin_pad else (triton.cdiv(pixels, 32),)
+            _mxfp8_dequant_x_sm90_kernel[grid_x](
+                x, x_in, pixels, CIN=cin, CIN_PAD=cin_pad, BLOCK_P=32, num_warps=8 if cin == cin_pad else 4,
+            )
+    else:
+        x_in = x
+
+    quantize = out_exponent is not None
+    out = torch.empty(b, ho, wo, cout, device=x.device, dtype=torch.float8_e4m3fn if quantize else torch.bfloat16)
+    grid = lambda meta: (triton.cdiv(rows, meta["BLOCK_M"]) * triton.cdiv(cout, meta["BLOCK_N"]),)
+    _mxfp8_conv2d_sm90_kernel[grid](
+        x_in, w_bf16, bias, out, out_exponent if quantize else channel_exponent,
+        b, h, w, ho, wo, rows, triton.next_power_of_2(rows), *_residual_args(residual, out),
+        out if residual_scale is None else residual_scale,
+        CIN=cin_pad, COUT=cout, TAPS=taps, KH=kh, KW=kw, SH=sh, SW=sw, PH=ph, PW=pw, DH=dh, DW=dw,
+        HAS_BIAS=bias is not None, RELU=relu, HAS_RESIDUAL=residual is not None,
+        HAS_RES_SCALE=residual_scale is not None, QUANT_OUT=quantize, CAST_A=not use_bf16_x,
+    )
+    return out
+
+
+@_mxfp8_conv2d_sm90_op.register_fake
+def _(
+    x: Tensor, channel_exponent: Tensor, weight: Tensor, weight_exponent: Tensor, bias: Tensor | None,
+    kh: int, kw: int, sh: int, sw: int, ph: int, pw: int, dh: int, dw: int,
+    relu: bool, residual: Tensor | None, residual_scale: Tensor | None, out_exponent: Tensor | None,
+) -> Tensor:
+    b, h, w, _ = x.shape
+    cout = weight.shape[0]
+    ho = (h + 2 * ph - dh * (kh - 1) - 1) // sh + 1
+    wo = (w + 2 * pw - dw * (kw - 1) - 1) // sw + 1
+    return x.new_empty((b, ho, wo, cout), dtype=torch.float8_e4m3fn if out_exponent is not None else torch.bfloat16)
+
+
+def _mxfp8_conv2d_triton_sm90(
+    x, channel_exponent, weight, weight_exponent, bias, kh, kw, sh, sw, ph, pw, dh, dw, *, relu=False, residual=None,
+    residual_scale=None, out_exponent=None,
+) -> Tensor:
+    return _mxfp8_conv2d_sm90_op(
+        x, channel_exponent, weight, weight_exponent, bias, kh, kw, sh, sw, ph, pw, dh, dw,
+        relu, residual, residual_scale, out_exponent,
+    )
+
+
+def _mxfp8_conv2d_sm90_eligible(
+    x, channel_exponent, weight, weight_exponent, bias, kh, kw, sh, sw, ph, pw, dh, dw, **_
+) -> bool:
+    """Use BF16-dequant wgmma on multi-tap convs with ``Cin >= 128`` (1.15-1.76x faster on H800); smaller
+    channels (64 ch) and 1x1 convs stay on single-kernel ``triton`` to avoid extra launch overhead."""
+    return (
+        _mxfp8_conv2d_eligible(x, channel_exponent, weight, weight_exponent, bias, kh, kw, sh, sw, ph, pw, dh, dw)
+        and kh * kw >= 4
+        and x.shape[-1] >= 128
+    )
+
+
+ops.mxfp8_conv2d.register(
+    "triton_sm90", device=DeviceSpec("cuda", (9, 0), (9, 0)),
+    requires=[Feature.TRITON, Feature.FP8_E4M3, Feature.WGMMA],
+    priority=1, when=_mxfp8_conv2d_sm90_eligible,
+)(_mxfp8_conv2d_triton_sm90)
 
 
 # -- fused static MXFP8 conv2d with block-scaled MMA (tl.dot_scaled) ------------------------------------

@@ -56,3 +56,7 @@ def load(name: str, capability: tuple[int, int] | None = None) -> ctypes.CDLL | 
             return None
         temporary.replace(library)  # atomic: concurrent processes build the same content
     return ctypes.CDLL(str(library))
+
+
+from flashim.backends.cuda import attention_sdpa as _attention_sdpa  # noqa: F401
+from flashim.backends.cuda import deformable_attention as _deformable_attention  # noqa: F401

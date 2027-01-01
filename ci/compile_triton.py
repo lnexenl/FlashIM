@@ -52,6 +52,13 @@ def direct_route(name, platform):
     return {
         "flashim.backends.triton._libdevice:_gelu_probe_kernel": ("int8_linear", "triton"),
         "flashim.backends.triton.attention:_deformable_attention_kernel": ("deformable_attention", "triton"),
+        "flashim.backends.triton.conv:_int8_conv2d_kernel": ("int8_conv2d", "triton"),
+        "flashim.backends.triton.conv:_int8_conv2d_sm90_kernel": ("int8_conv2d", "triton_sm90"),
+        "flashim.backends.triton.gemm:_fp8_gemm_kernel": ("mxfp8_linear", "triton"),
+        "flashim.backends.triton.resample:_add_rows_kernel": ("upsample_add", "triton_rows"),
+        "flashim.backends.triton.resample:_concat_pair_kernel": ("upsample_concat", "triton_rows"),
+        "flashim.backends.triton.resample:_upsample_add_nhwc_kernel": ("upsample_add", "triton"),
+        "flashim.backends.triton.resample:_upsample_combine_kernel": ("upsample_concat", "triton"),
     }[name]
 
 

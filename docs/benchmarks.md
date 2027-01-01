@@ -6,7 +6,8 @@ keypoints), the [pair time of sparse pipelines](#pair-time-of-sparse-pipelines) 
 [FlexGlue](#flexglue-sparse-to-dense). Check [Accuracy](#accuracy) before picking the fastest cell.
 
 - **GPU-measured reference.** All numbers on this page use PyTorch 2.11. The latency tables use an NVIDIA GeForce
-  RTX 5070 Ti (`sm_120`), torch 2.11.0+cu130 and Triton 3.6.
+  RTX 5070 Ti (`sm_120`), torch 2.11.0+cu130 and Triton 3.6. For NVIDIA H800 (`sm_90`) latency tables under the same
+  protocol, see [benchmarks/h800.md](benchmarks/h800.md).
 - **Supported versions.** CI runs CPU tests and compiles kernels at the PyTorch 2.10.0 floor, 2.11 and the latest
   stable release. The CUDA C++ jobs use the JetPack 6, Blackwell and CUDA 13 toolkits. GPU execution, latency and
   accuracy are verified locally on the reference configuration.
