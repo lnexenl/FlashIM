@@ -1311,12 +1311,14 @@ ops.conv2d_small_cin_quantize_int8.register(
 
 # -- fused static MXFP8 conv2d (implicit GEMM) --------------------------------------------------
 
+# (128, 128, 4, 3) is omitted: on sm_100a with Triton 3.9, tcgen05.ld.32x32b.x128 across 4 warps plus per-block
+# scale broadcasts overflows the 255-register limit (ptxas C7600) when TAPS * CIN_BLOCKS == 2; (128, 128, 8, 2) stays.
 _MXFP8_CONV2D_CONFIGS = [
     triton.Config({"BLOCK_M": bm, "BLOCK_N": bn}, num_warps=nw, num_stages=ns)
     for bm, bn, nw, ns in [
         (32, 32, 4, 3), (32, 64, 4, 3), (64, 32, 4, 3),
         (64, 64, 4, 3), (64, 64, 8, 3), (64, 128, 4, 3),
-        (128, 64, 4, 3), (128, 128, 4, 3), (128, 128, 8, 2),
+        (128, 64, 4, 3), (128, 128, 8, 2),
     ]
 ]
 
