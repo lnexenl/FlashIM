@@ -14,7 +14,7 @@
   <a href="#license">Code: Apache-2.0 with MIT and DINOv3 parts</a> ·
   <a href="https://github.com/lnexenl/FlashIM/blob/main/docs/licenses.md">Weights: per model, some non-commercial</a> ·
   <a href="https://github.com/lnexenl/FlashIM/blob/main/docs/models.md">Models</a> ·
-  <a href="https://github.com/lnexenl/FlashIM/blob/main/docs/benchmarks.md">Inference benchmark</a> ·
+  <a href="https://github.com/lnexenl/FlashIM/blob/main/docs/benchmarks.md">Inference benchmark</a> (<a href="https://github.com/lnexenl/FlashIM/blob/main/docs/benchmarks-h800.md">H800</a>) ·
   <a href="https://github.com/lnexenl/FlashIM/blob/main/docs/configuration.md">Configuration</a> ·
   <a href="https://github.com/lnexenl/FlashIM/blob/main/docs/platforms.md">Platforms</a> ·
   <a href="https://github.com/lnexenl/FlashIM/blob/main/docs/architecture.md">Architecture</a>
